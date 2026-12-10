@@ -60,12 +60,13 @@ socket, such as the client end of most connections.
 ### Socket files
 
 - `bind` creates the socket file and fails with `EADDRINUSE` if the path
-  already exists. domino never removes a file it did not create.
+  already exists. It never removes an existing file.
 - `close`, or the finalizer of a socket that was never closed, removes the
-  socket file that `bind` created. It is not removed if something else has
-  replaced it in the meantime.
+  path that `bind` created, as libuv and Node do. If another process has
+  meanwhile removed that file and bound a socket of its own there, that file
+  is removed instead.
 - Paths are not truncated. A path longer than the platform allows fails with
-  `EINVAL`: the limit is 107 bytes on Linux, and 253 bytes on macOS.
+  `EINVAL`: the limit is 108 bytes on Linux, and 253 bytes on macOS.
 - Paths may not contain a NUL byte. The Linux abstract namespace is not
   supported.
 
@@ -99,9 +100,14 @@ checks the runtime's libuv version when it attaches.
 ### Limitation
 
 The first domino operation in a process must not run on the loop thread, that
-is, inside a `(sync := true)` continuation of another runtime I/O operation.
-Attaching waits for a timer callback, which that thread would then never run.
-Once attached, every operation may run anywhere.
+is, inside an explicit `(sync := true)` continuation of a runtime I/O
+operation. Attaching waits for a timer callback, which that thread cannot run
+while it waits. Such a call fails after five seconds with an error saying so.
+The attach then completes, and later operations work.
+
+Ordinary `Async` code is not affected. Its continuations run in the task pool,
+so a first operation after `await`, `sleep` or Std TCP I/O attaches normally.
+Once domino is attached, every operation may run anywhere.
 
 ## Development
 
@@ -113,7 +119,8 @@ lake test -- echo names     # selected cases only
 
 `lake test` runs the suite in `Tests/Main.lean` twice. The first run is a
 compiled executable. The second runs under the interpreter, with the library's
-shared facet loaded as `lean` loads it for dependents. One case talks to a
+shared facet loaded as `lean` loads it for dependents. Then two cases about the
+first domino operation run, each in a process of its own. One case talks to a
 peer written in Python, and is skipped if `python3` is not on the `PATH`.
 
 ## License

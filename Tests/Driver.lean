@@ -12,7 +12,8 @@ private def run (dir : System.FilePath) (cmd : String) (args : Array String) : I
 /--
 Run the test suite twice: as the compiled `domino-tests`, which links the shim statically, and
 under the interpreter with the library's shared facet, which binds the shim to `libleanshared`.
-`args` select cases by name. Stop at the first failing run and return its exit code.
+Then run each isolated case in a fresh process. `args` select cases of the suite by name, and skip
+the isolated cases. Stop at the first failing run and return its exit code.
 -/
 def main (args : List String) : IO UInt32 := do
   -- Lake puts the test binaries in the package's `.lake/build/bin`.
@@ -23,9 +24,15 @@ def main (args : List String) : IO UInt32 := do
   let ext := if System.Platform.isOSX then "dylib" else "so"
   let shared := root / ".lake" / "build" / "lib" / s!"libdomino_Domino.{ext}"
   let lean := (← IO.getEnv "LEAN").getD "lean"
-  let runs : Array (String × Array String) := #[
-    ((bin / "domino-tests").toString, args.toArray),
+  let tests := (bin / "domino-tests").toString
+  let suite : Array (String × Array String) := #[
+    (tests, args.toArray),
     (lean, #[s!"--load-dynlib={shared}", "--run", "Tests/Main.lean"] ++ args.toArray)]
+  -- Each must make the first domino operation in its process.
+  let isolated := if args.isEmpty then
+      #["firstUseAfterAwait", "firstUseInSync"].map fun name => (tests, #[name])
+    else #[]
+  let runs := suite ++ isolated
   for (cmd, args) in runs do
     let code ← run root cmd args
     if code != 0 then return code

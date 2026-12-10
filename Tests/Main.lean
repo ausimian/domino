@@ -2,6 +2,7 @@ module
 
 import Domino
 import Std.Async.Timer
+import Std.Internal.UV.Timer
 
 open Std.Async
 open Domino.Socket
@@ -179,6 +180,20 @@ private def bindErrorsCase (dir : System.FilePath) : Async Unit := do
   server.close
 
 private def connectErrorsCase (dir : System.FilePath) : Async Unit := do
+  -- A second connect fails while the first is pending, or because it has connected; either way
+  -- the first one completes.
+  let path := dir / "s"
+  let server ← listening path
+  let client ← Client.mk
+  let first ← client.native.connect path.toString
+  expectFailure "a second connect" (client.connect path)
+  Async.ofPromise (pure first)
+  let accepted ← server.accept
+  client.send "x".toUTF8
+  check ((← readExactly accepted 1) == "x".toUTF8) "connection after a second connect differed"
+  accepted.close
+  client.close
+  server.close
   let client ← Client.mk
   expectFailure "connecting to a missing path" (client.connect (dir / "missing"))
   client.close
@@ -190,7 +205,7 @@ private def connectErrorsCase (dir : System.FilePath) : Async Unit := do
   client.close
 
 private def longPathCase (dir : System.FilePath) : Async Unit := do
-  -- Longer than any platform's limit: 107 bytes on Linux, and 253 on macOS, where libuv sizes the
+  -- Longer than any platform's limit: 108 bytes on Linux, and 253 on macOS, where libuv sizes the
   -- address by `SOCK_MAXADDRLEN` rather than `sun_path`.
   let path := dir / String.ofList (List.replicate 300 'x')
   let server ← Server.mk
@@ -316,6 +331,17 @@ private def cases : List (String × (System.FilePath → Async Unit)) := [
   ("interop", interopCase)
 ]
 
+/-- An echo round trip over a fresh server and client in `dir`. -/
+private def roundTrip (dir : System.FilePath) : Async Unit := do
+  let path := dir / "s"
+  let server ← listening path
+  let (client, accepted) ← pair server path
+  client.send "ping".toUTF8
+  check ((← readExactly accepted 4) == "ping".toUTF8) "round trip differed"
+  accepted.close
+  client.close
+  server.close
+
 /-- A short temporary directory: socket paths must fit in `sun_path`. -/
 private def withShortTempDir (f : System.FilePath → IO α) : IO α := do
   let bytes ← IO.getRandomBytes 6
@@ -324,8 +350,51 @@ private def withShortTempDir (f : System.FilePath → IO α) : IO α := do
   IO.FS.createDir dir
   try f dir finally IO.FS.removeDirAll dir
 
+/-- The first domino operation in the process runs after an `await`, on a task-pool thread. -/
+private def firstUseAfterAwaitCase (dir : System.FilePath) : IO Unit := do
+  Async.block do
+    sleep 5
+    roundTrip dir
+
+/--
+The first domino operation in the process runs in a `(sync := true)` continuation on the event
+loop thread. It cannot attach there, so it fails after a timeout rather than panicking or hanging;
+then the attachment completes, and later operations work.
+-/
+private def firstUseInSyncCase (dir : System.FilePath) : IO Unit := do
+  let timer ← Std.Internal.UV.Timer.mk 5 false
+  let fired ← timer.next
+  let outcome ← IO.Promise.new (α := Except IO.Error Server)
+  discard <| BaseIO.mapTask (t := fired.result?) (sync := true) fun _ => do
+    outcome.resolve (← Server.mk.toBaseIO)
+  match ← IO.wait outcome.result? with
+  | some (.error e) =>
+    unless (toString e).contains "timed out attaching" do
+      throw <| IO.userError s!"unexpected error: {e}"
+  | some (.ok _) => throw <| IO.userError "attached on the loop thread"
+  | none => throw <| IO.userError "the continuation never ran"
+  roundTrip dir |>.block
+
+/--
+Cases that must make the first domino operation in their process. They run only when named, and
+the driver runs each in a process of its own.
+-/
+private def isolatedCases : List (String × (System.FilePath → IO Unit)) := [
+  ("firstUseAfterAwait", firstUseAfterAwaitCase),
+  ("firstUseInSync", firstUseInSyncCase)
+]
+
 /-- Runs the cases named in `args`, or every case. Returns the number of failures. -/
 public def main (args : List String) : IO UInt32 := do
+  if let [name] := args then
+    if let some (_, run) := isolatedCases.find? (·.1 == name) then
+      IO.println name
+      if ← Domino.Internal.Attach.attached then
+        IO.eprintln "  FAILED: already attached; an isolated case must run in a fresh process"
+        return 1
+      match ← (withShortTempDir run).toBaseIO with
+      | .ok () => IO.println "1/1 passed"; return 0
+      | .error e => IO.eprintln s!"  FAILED: {e}"; return 1
   let selected := if args.isEmpty then cases else cases.filter (args.contains ·.1)
   if selected.isEmpty then
     IO.eprintln s!"no such case; cases are: {cases.map (·.1)}"

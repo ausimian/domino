@@ -7,6 +7,12 @@
  * runtime. This file replaces that lock with its own, described below.
  */
 
+/* libuv's headers need POSIX declarations, which glibc hides under `-std=c11`. libuv itself is
+ * built with `_GNU_SOURCE`. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <lean/lean.h>
 #include <uv.h>
 
@@ -18,8 +24,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #if defined(_WIN32)
 #error "domino does not support Windows"
@@ -197,6 +201,10 @@ static lean_obj_res io_invalid_argument(char const * msg) {
     return lean_io_result_mk_error(lean_mk_io_error_invalid_argument(EINVAL, lean_mk_string(msg)));
 }
 
+static lean_obj_res io_user_error(char const * msg) {
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
+}
+
 static lean_obj_res io_other_error(int code, char const * msg) {
     return lean_io_result_mk_error(lean_mk_io_error_other_error((uint32_t)code, lean_mk_string(msg)));
 }
@@ -331,14 +339,14 @@ LEAN_EXPORT lean_obj_res domino_attach_on_loop(uint64_t gen) {
      * be newer than the library they are used with. */
     unsigned runtime = uv_version();
     if ((runtime >> 16) != UV_VERSION_MAJOR || runtime < (unsigned)UV_VERSION_HEX) {
-        return io_other_error(0, "domino: the Lean runtime's libuv version does not match the vendored libuv headers");
+        return io_user_error("domino: the Lean runtime's libuv version does not match the vendored libuv headers");
     }
 
     /* The runtime's loop always has work: its own wake-up handle. A loop with
      * none is a second copy of libuv, linked into this shim's library, whose
      * loop no thread runs. */
     if (!uv_loop_alive(uv_default_loop())) {
-        return io_other_error(0, "domino: the shim is linked against its own copy of libuv instead of the Lean runtime's");
+        return io_user_error("domino: the shim is linked against its own copy of libuv instead of the Lean runtime's");
     }
 
     g_pipe_class = lean_register_external_class(pipe_finalizer, pipe_foreach);
@@ -390,10 +398,8 @@ typedef struct {
     bool        shutdown_requested;   /* Whether `uv_shutdown` was already requested. */
     bool        listening;            /* Whether `uv_listen` succeeded. */
     bool        closed;               /* Whether `close` closed the handle. Every later operation fails. */
+    bool        connecting;           /* Whether a `connect` is pending. */
     unsigned    pending_connections;  /* Connections reported by the listen callback and not yet accepted. */
-    char *      bound_path;           /* The path `bind` created, removed on close. */
-    dev_t       bound_dev;            /* The socket file `bind` created, so that a file someone */
-    ino_t       bound_ino;            /*   else put at the path later is not removed. */
 } domino_pipe;
 
 static domino_pipe * to_pipe(b_lean_obj_arg o) {
@@ -414,33 +420,14 @@ static void pipe_foreach(void * ptr, b_lean_obj_arg f) {
     }
 }
 
-/* Removes the socket file `p` bound, unless something else replaced it. */
-static void unlink_bound_path(domino_pipe * p) {
-    if (p->bound_path == NULL) {
-        return;
-    }
-    struct stat st;
-    if (stat(p->bound_path, &st) == 0 && S_ISSOCK(st.st_mode) &&
-        st.st_dev == p->bound_dev && st.st_ino == p->bound_ino) {
-        unlink(p->bound_path);
-    }
-    free(p->bound_path);
-    p->bound_path = NULL;
-}
-
-static void pipe_free(domino_pipe * p) {
-    free(p->bound_path);
-    free(p);
-}
-
 static void close_freed_pipe_cb(uv_handle_t * handle) {
-    pipe_free((domino_pipe *)handle->data);
+    free(handle->data);
 }
 
-/* Runs on the loop thread for a pipe whose Lean object was freed before `close`. */
+/* Runs on the loop thread for a pipe whose Lean object was freed before
+ * `close`. Like `close`, `uv_close` removes the socket file `bind` created. */
 static void close_freed_pipe(void * arg) {
     domino_pipe * p = (domino_pipe *)arg;
-    unlink_bound_path(p);
     /* No callback reads `data` as the Lean object after `uv_close`. */
     p->uv.data = p;
     uv_close((uv_handle_t *)&p->uv, close_freed_pipe_cb);
@@ -451,7 +438,7 @@ static void pipe_finalizer(void * ptr) {
 
     /* `close` held the pipe until its close callback, so the handle is already fully closed. */
     if (p->closed) {
-        pipe_free(p);
+        free(p);
         return;
     }
 
@@ -485,7 +472,7 @@ static lean_obj_res pipe_make(int * error) {
 /* Domino.Internal.Pipe.newRaw : IO Pipe */
 LEAN_EXPORT lean_obj_res domino_pipe_new(void) {
     if (!atomic_load(&g_attached)) {
-        return io_other_error(0, "domino: not attached to the event loop");
+        return io_user_error("domino: not attached to the event loop");
     }
 
     int error = 0;
@@ -511,6 +498,7 @@ typedef struct {
 
 static void on_connect(uv_connect_t * uv, int status) {
     connect_req * req = (connect_req *)uv->data;
+    to_pipe(req->socket)->connecting = false;
     resolve_with_code(status, req->promise);
     lean_dec(req->promise);
     lean_dec(req->socket);
@@ -541,10 +529,14 @@ LEAN_EXPORT lean_obj_res domino_pipe_connect(b_lean_obj_arg socket, b_lean_obj_a
     loop_enter();
     if (p->closed) {
         result = UV_EBADF;
+    } else if (p->connecting) {
+        /* Unlike `uv_tcp_connect`, libuv would replace the pending request. */
+        result = UV_EALREADY;
     } else {
         /* Errors from `connect` itself arrive in the callback. */
         result = uv_pipe_connect2(&req->uv, &p->uv, lean_string_cstr(path), len,
                                   UV_PIPE_NO_TRUNCATE, on_connect);
+        p->connecting = result == 0;
     }
     loop_exit();
 
@@ -825,31 +817,12 @@ LEAN_EXPORT lean_obj_res domino_pipe_bind(b_lean_obj_arg socket, b_lean_obj_arg 
         return io_uv_error(result);
     }
 
-    char * copy = malloc(len + 1);
-    if (copy == NULL) {
-        return io_uv_error(UV_ENOMEM);
-    }
-    memcpy(copy, lean_string_cstr(path), len + 1);
-
+    /* libuv records the path and removes the socket file when the handle closes. */
     loop_enter();
-    if (p->closed) {
-        /* On a closed handle, libuv would open a new socket. */
-        result = UV_EBADF;
-    } else if (p->bound_path != NULL) {
-        result = UV_EINVAL;
-    } else {
-        result = uv_pipe_bind2(&p->uv, copy, len, UV_PIPE_NO_TRUNCATE);
-        struct stat st;
-        if (result == 0 && stat(copy, &st) == 0) {
-            p->bound_path = copy;
-            p->bound_dev = st.st_dev;
-            p->bound_ino = st.st_ino;
-            copy = NULL;
-        }
-    }
+    /* On a closed handle, libuv would open a new socket. */
+    result = p->closed ? UV_EBADF : uv_pipe_bind2(&p->uv, lean_string_cstr(path), len, UV_PIPE_NO_TRUNCATE);
     loop_exit();
 
-    free(copy);
     if (result < 0) {
         return io_uv_error(result);
     }
@@ -1177,11 +1150,9 @@ LEAN_EXPORT lean_obj_res domino_pipe_close(b_lean_obj_arg socket) {
         accept_cancelled = true;
     }
 
-    unlink_bound_path(p);
-
-    /* libuv reads `data` as the Lean object until the close callback, which
-     * then releases it. Pending writes, connects and shutdowns complete with
-     * `UV_ECANCELED` before that. */
+    /* libuv removes the socket file `bind` created, and reads `data` as the
+     * Lean object until the close callback, which then releases it. Pending
+     * writes, connects and shutdowns complete with `UV_ECANCELED` before that. */
     lean_inc(socket);
     uv_close((uv_handle_t *)&p->uv, on_close);
     loop_exit();

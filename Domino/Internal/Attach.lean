@@ -20,7 +20,9 @@ gives up, and the attempt is retried.
 
 The first domino operation must not run on the loop thread, inside a `(sync := true)`
 continuation of some other runtime operation, because the attachment would then wait for a timer
-that the blocked loop thread could never fire. Every later operation may.
+that the blocked loop thread could never fire. It fails after `attachTimeoutMs` instead; the timer
+then fires, and the attachment completes for later operations. Ordinary `Async` code is not
+affected, because its continuations run in the task pool rather than on the loop thread.
 -/
 
 namespace Domino.Internal.Attach
@@ -44,6 +46,9 @@ whether the native code is attached.
 @[extern "domino_attach_on_loop"]
 opaque attachOnLoop (gen : UInt64) : IO Bool
 
+/-- How long an attempt waits for its continuation to run. -/
+private def attachTimeoutMs : Nat := 5000
+
 /-- One attempt with a timer of `delay` milliseconds. Returns whether the native code is attached. -/
 private def attempt (delay : UInt64) : IO Bool := do
   let gen ← nextGeneration
@@ -53,6 +58,16 @@ private def attempt (delay : UInt64) : IO Bool := do
   discard <| BaseIO.mapTask (t := fired.result?) (sync := true) fun _ => do
     result.resolve (← (attachOnLoop gen).toBaseIO)
   arm gen
+  -- Polls rather than waits: in a `(sync := true)` task, waiting panics. A wait that cannot end is
+  -- the case the module documentation describes, so it fails after a while instead.
+  let deadline := (← IO.monoMsNow) + attachTimeoutMs
+  repeat
+    if ← result.isResolved then break
+    if (← IO.monoMsNow) ≥ deadline then
+      throw <| IO.userError s!"domino: timed out attaching to the event loop after \
+        {attachTimeoutMs} ms; the first domino operation in a process must not run in a \
+        `(sync := true)` continuation on the event loop thread"
+    IO.sleep 1
   let outcome ← IO.wait result.result?
   -- Keeps the timer alive until its callback has run.
   timer.stop
