@@ -28,9 +28,10 @@ def main (args : List String) : IO UInt32 := do
   let suite : Array (String × Array String) := #[
     (tests, args.toArray),
     (lean, #[s!"--load-dynlib={shared}", "--run", "Tests/Main.lean"] ++ args.toArray)]
-  -- Each must make the first domino operation in its process.
+  -- Each needs a fresh process (first domino operation or reactor shutdown).
   let isolated := if args.isEmpty then
-      #["firstUseAfterAwait", "firstUseInSync"].map fun name => (tests, #[name])
+      #["firstUseAfterAwait", "firstUseInSync", "shutdownBeforeStart", "shutdownCancelsPending"].map
+        fun name => (tests, #[name])
     else #[]
   let runs := suite ++ isolated
   for (cmd, args) in runs do

@@ -244,4 +244,26 @@ def getSockName (s : Client) : IO (Option System.FilePath) :=
 
 end Client
 end Socket
+
+/--
+Shuts down domino's background reactor thread: stops accepting new sockets and operations, cancels
+pending reactor-owned socket operations with `ECANCELED`, drains queued reactor completions, and
+waits for the reactor thread to exit.
+
+Call this before `main` returns if the process may exit with pending operations or immediately after
+closing sockets, so no promise resolution on the reactor thread can race with Lean's task-manager
+teardown. Concurrent `close` calls resolve any operations they detached on the closing thread rather
+than on the reactor, so callers should also await concurrent `close` calls before returning from
+`main`. Synchronous (`sync := true`) continuations attached directly to `Domino.Internal.Pipe`
+promises run inline on the reactor thread and must not block waiting on other domino operations.
+
+Idempotent: calling `shutdown` when the reactor was never started or has already stopped does
+nothing. Once `shutdown` has been called, creating new sockets and starting new operations
+(including `bind` and `listen`) fail, while closing existing sockets continues to work. Fails if
+called from inside a synchronous (`sync := true`) continuation running on the reactor thread.
+-/
+@[inline]
+def shutdown : IO Unit :=
+  Internal.shutdown
+
 end Domino
