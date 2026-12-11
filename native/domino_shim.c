@@ -1,29 +1,37 @@
 /*
- * Unix domain stream sockets for Lean, on the Lean runtime's libuv event loop.
+ * Unix domain stream sockets for Lean, driven by a private POSIX poll(2) reactor thread.
  *
- * The socket operations are a port of the runtime's `src/runtime/uv/tcp.cpp`
- * (Lean 4, Apache 2.0) to `uv_pipe_t`. The runtime guards every libuv call
- * with a lock on its loop, `lean::global_ev`, which is internal to the
- * runtime. This file replaces that lock with its own, described below.
+ * All socket operations use non-blocking AF_UNIX SOCK_STREAM file descriptors.
+ * A single lazily-started detached daemon thread runs poll(2) over active
+ * sockets plus a self-pipe wake-up channel, resolving Lean IO.Promise values
+ * directly when I/O completes.
  */
 
-/* libuv's headers need POSIX declarations, which glibc hides under `-std=c11`. libuv itself is
- * built with `_GNU_SOURCE`. */
+/* glibc hides POSIX/GNU socket declarations (poll, accept4, SOCK_NONBLOCK,
+ * SOCK_CLOEXEC, MSG_NOSIGNAL, strnlen) under `-std=c11`. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 
 #include <lean/lean.h>
-#include <uv.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
 
 #if defined(_WIN32)
 #error "domino does not support Windows"
@@ -33,176 +41,39 @@
 LEAN_EXPORT lean_obj_res lean_io_promise_new(void);
 LEAN_EXPORT lean_obj_res lean_io_promise_resolve(lean_obj_arg value, b_lean_obj_arg promise);
 
-/* =========================================================================
- * The loop lock
- *
- * libuv is not thread-safe. The runtime runs its loop, `uv_default_loop()`, on
- * a thread of its own, and serialises libuv calls with a mutex that the loop
- * thread holds while it runs `uv_run`. That mutex is internal, so this file
- * cannot take it. Instead it takes the loop thread itself:
- *
- * - Once, on the loop thread, `domino_attach_on_loop` initialises `g_async`, a
- *   `uv_async_t` on the runtime's loop. Lean code gets there with a
- *   `(sync := true)` continuation on a timer promise, which runs inline in the
- *   timer callback (see `Domino/Internal/Attach.lean`).
- *
- * - `loop_enter` queues a request and wakes `g_async`. Its callback, `drain`,
- *   runs on the loop thread with the runtime's mutex held. It grants the
- *   request and waits until the requester calls `loop_exit`. While it waits,
- *   no other thread can touch libuv: the runtime's own callers wait for its
- *   mutex, and other callers here wait in the queue. That is the same
- *   exclusion the runtime's lock gives, so the requester may call libuv.
- *
- * - On the loop thread, in libuv callbacks and in the continuations they run
- *   inline, the runtime's mutex is already held, so `loop_enter` does nothing.
- *
- * While a request holds the loop, the loop thread also holds the runtime's
- * mutex. The requester must therefore not call anything that may take that
- * mutex: no runtime libuv binding, and no `lean_dec` or promise resolution,
- * since either can run finalizers or continuations. Like `tcp.cpp`, the
- * functions below release references and resolve promises after
- * `loop_exit`.
- *
- * Finalizers may run on any thread, including one that holds the runtime's
- * mutex, so they never wait for the loop. They queue a task for `drain` to
- * run instead.
- * ========================================================================= */
+/* Cap iovec stack arrays to a small portable size that is always <= IOV_MAX. */
+#define DOMINO_MAX_IOV 64
+#if defined(IOV_MAX) && IOV_MAX < DOMINO_MAX_IOV
+#undef DOMINO_MAX_IOV
+#define DOMINO_MAX_IOV IOV_MAX
+#endif
 
-typedef struct domino_work {
-    struct domino_work * next;
-    /* A task to run on the loop thread, or `NULL` for a `loop_enter` request. */
-    void (*fn)(void *);
-    void * arg;
-    /* For a request: set when `drain` grants it. On the requester's stack. */
-    bool * granted;
-} domino_work;
+/* Buffer size for getsockname/getpeername large enough for Darwin SOCK_MAXADDRLEN. */
+#if defined(SOCK_MAXADDRLEN) && SOCK_MAXADDRLEN > 256
+#define DOMINO_SOCKADDR_BUF_SIZE (SOCK_MAXADDRLEN + 1)
+#else
+#define DOMINO_SOCKADDR_BUF_SIZE 256
+#endif
 
-static uv_async_t g_async;
-static atomic_bool g_attached;
-static atomic_uint_fast64_t g_generation;
-static atomic_uint_fast64_t g_armed;
+/* Initial pollfd snapshot capacity pre-allocated when the reactor starts. */
+#define DOMINO_INITIAL_POLL_CAP 64
 
-static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_queue_cond = PTHREAD_COND_INITIALIZER;
-static domino_work * g_queue_head;
-static domino_work * g_queue_tail;
-/* Whether the request `drain` last granted has called `loop_exit`. */
-static bool g_released;
+/* Bounded poll timeout (ms) used when omitting sockets due to poll limit or OOM. */
+#define DOMINO_OOM_POLL_TIMEOUT_MS 10
 
-static _Thread_local bool t_on_loop_thread;
-/* How many times this thread has entered the loop without exiting it. */
-static _Thread_local unsigned t_loop_depth;
-
-static void queue_push(domino_work * w) {
-    w->next = NULL;
-    if (g_queue_tail != NULL) {
-        g_queue_tail->next = w;
-    } else {
-        g_queue_head = w;
-    }
-    g_queue_tail = w;
-}
-
-static void drain(uv_async_t * handle) {
-    (void)handle;
-    for (;;) {
-        pthread_mutex_lock(&g_queue_mutex);
-        domino_work * w = g_queue_head;
-        if (w == NULL) {
-            pthread_mutex_unlock(&g_queue_mutex);
-            return;
-        }
-        g_queue_head = w->next;
-        if (g_queue_head == NULL) {
-            g_queue_tail = NULL;
-        }
-
-        if (w->fn == NULL) {
-            /* `w` lives on the requester's stack: it may be gone once granted. */
-            g_released = false;
-            *w->granted = true;
-            pthread_cond_broadcast(&g_queue_cond);
-            while (!g_released) {
-                pthread_cond_wait(&g_queue_cond, &g_queue_mutex);
-            }
-            pthread_mutex_unlock(&g_queue_mutex);
-        } else {
-            pthread_mutex_unlock(&g_queue_mutex);
-            w->fn(w->arg);
-            free(w);
-        }
-    }
-}
-
-static void loop_enter(void) {
-    if (t_on_loop_thread || t_loop_depth++ > 0) {
-        return;
-    }
-
-    bool granted = false;
-    domino_work w = { .fn = NULL, .arg = NULL, .granted = &granted };
-
-    pthread_mutex_lock(&g_queue_mutex);
-    queue_push(&w);
-    pthread_mutex_unlock(&g_queue_mutex);
-
-    uv_async_send(&g_async);
-
-    pthread_mutex_lock(&g_queue_mutex);
-    while (!granted) {
-        pthread_cond_wait(&g_queue_cond, &g_queue_mutex);
-    }
-    pthread_mutex_unlock(&g_queue_mutex);
-}
-
-static void loop_exit(void) {
-    if (t_on_loop_thread || --t_loop_depth > 0) {
-        return;
-    }
-
-    pthread_mutex_lock(&g_queue_mutex);
-    g_released = true;
-    pthread_cond_broadcast(&g_queue_cond);
-    pthread_mutex_unlock(&g_queue_mutex);
-}
-
-/* Runs `fn(arg)` on the loop thread without waiting for it. `false` if out of memory. */
-static bool loop_post(void (*fn)(void *), void * arg) {
-    if (t_on_loop_thread) {
-        fn(arg);
-        return true;
-    }
-
-    domino_work * w = malloc(sizeof(domino_work));
-    if (w == NULL) {
-        return false;
-    }
-    w->fn = fn;
-    w->arg = arg;
-    w->granted = NULL;
-
-    pthread_mutex_lock(&g_queue_mutex);
-    queue_push(w);
-    pthread_mutex_unlock(&g_queue_mutex);
-
-    uv_async_send(&g_async);
-    return true;
-}
+/* Reusable read scratch buffer size on the reactor thread. */
+#define DOMINO_READ_SCRATCH_SIZE (256 * 1024)
 
 /* =========================================================================
- * Lean helpers (ports of the runtime's `util.h` and `buffer.h`)
+ * Lean helpers
  * ========================================================================= */
 
-static lean_obj_res io_uv_error(int code) {
-    return lean_io_result_mk_error(lean_decode_uv_error(code, NULL));
+static lean_obj_res io_errno(int err) {
+    return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
 }
 
 static lean_obj_res io_invalid_argument(char const * msg) {
     return lean_io_result_mk_error(lean_mk_io_error_invalid_argument(EINVAL, lean_mk_string(msg)));
-}
-
-static lean_obj_res io_user_error(char const * msg) {
-    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 
 static lean_obj_res io_other_error(int code, char const * msg) {
@@ -231,7 +102,7 @@ static lean_obj_res mk_option_none(void) {
     return lean_box(0);
 }
 
-/* The loop thread resolves and releases the promise, so its refcount has to be atomic. */
+/* Promises may be resolved and released by the reactor thread, so mark them MT. */
 static lean_obj_res mk_mt_promise(void) {
     lean_object * promise = lean_io_promise_new();
     lean_mark_mt(promise);
@@ -242,10 +113,9 @@ static void resolve(lean_obj_arg value, b_lean_obj_arg promise) {
     lean_dec(lean_io_promise_resolve(value, promise));
 }
 
-/* Resolves `promise` with `.ok ()` if `status` is zero, and with the libuv error otherwise. */
-static void resolve_with_code(int status, b_lean_obj_arg promise) {
-    resolve(status == 0 ? mk_except_ok(lean_box(0))
-                        : mk_except_err(lean_decode_uv_error(status, NULL)),
+static void resolve_errno(int err, b_lean_obj_arg promise) {
+    resolve(err == 0 ? mk_except_ok(lean_box(0))
+                     : mk_except_err(lean_decode_io_error(err, NULL)),
             promise);
 }
 
@@ -255,7 +125,6 @@ static void dec_opt(lean_object * o) {
     }
 }
 
-/* `NULL` if `size` is a valid receive buffer size, and otherwise the error to return. */
 static lean_obj_res recv_size_error(uint64_t size) {
     if (size == 0) {
         return io_invalid_argument("receive buffer size must be positive");
@@ -266,150 +135,1112 @@ static lean_obj_res recv_size_error(uint64_t size) {
     return NULL;
 }
 
-/* Sets the size of a receive buffer to the `nread` bytes it received, moving a
- * read that fills less than half of it into a buffer of its own size. */
-static lean_object * fit_read_buffer(lean_object * byte_array, size_t nread) {
-    if (nread * 2 >= lean_sarray_capacity(byte_array)) {
-        lean_sarray_set_size(byte_array, nread);
-        return byte_array;
-    }
+/* =========================================================================
+ * POSIX socket helpers
+ * ========================================================================= */
 
-    lean_object * fitted = lean_alloc_sarray(1, nread, nread);
-    memcpy(lean_sarray_cptr(fitted), lean_sarray_cptr(byte_array), nread);
-    lean_dec(byte_array);
-    return fitted;
+static bool is_wouldblock(int err) {
+    return err == EAGAIN || err == EWOULDBLOCK;
 }
 
-/* Checks a socket path and returns its length, or a negative libuv error. A
- * path with a NUL byte is rejected: libuv would truncate it, or on Linux read
- * a leading NUL as the abstract namespace. */
-static int check_path(b_lean_obj_arg path, size_t * len) {
-    size_t n = lean_string_size(path) - 1;
-    if (n == 0 || memchr(lean_string_cstr(path), 0, n) != NULL) {
-        return UV_EINVAL;
+static int set_cloexec_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+        return errno;
     }
-    *len = n;
+    flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return errno;
+    }
     return 0;
 }
 
+static int configure_socket_fd(int fd, bool need_flags) {
+    if (need_flags) {
+        int err = set_cloexec_nonblock(fd);
+        if (err != 0) {
+            return err;
+        }
+    }
+#if defined(SO_NOSIGPIPE)
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) {
+        return errno;
+    }
+#endif
+    return 0;
+}
+
+static int create_unix_socket(int * out_err) {
+    int fd;
+    bool need_flags = true;
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        need_flags = false;
+    } else if (errno != EINVAL && errno != EPROTOTYPE) {
+        *out_err = errno;
+        return -1;
+    } else {
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    }
+#else
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
+    if (fd < 0) {
+        *out_err = errno;
+        return -1;
+    }
+    int err = configure_socket_fd(fd, need_flags);
+    if (err != 0) {
+        close(fd);
+        *out_err = err;
+        return -1;
+    }
+    return fd;
+}
+
+static int accept_unix_socket(int server_fd, int * out_err) {
+    int fd;
+    bool need_flags = true;
+    for (;;) {
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+        fd = accept4(server_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd >= 0) {
+            need_flags = false;
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == ENOSYS) {
+            fd = accept(server_fd, NULL, NULL);
+            if (fd < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        *out_err = errno;
+        return -1;
+#else
+        fd = accept(server_fd, NULL, NULL);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        *out_err = errno;
+        return -1;
+#endif
+    }
+    if (fd < 0) {
+        *out_err = errno;
+        return -1;
+    }
+    int err = configure_socket_fd(fd, need_flags);
+    if (err != 0) {
+        close(fd);
+        *out_err = err;
+        return -1;
+    }
+    return fd;
+}
+
+/* Vectored write that suppresses SIGPIPE: SO_NOSIGPIPE is set on macOS,
+ * while Linux uses sendmsg(2) with MSG_NOSIGNAL. */
+static ssize_t socket_writev(int fd, struct iovec * iov, int iovcnt) {
+#if defined(SO_NOSIGPIPE)
+    return writev(fd, iov, iovcnt);
+#elif defined(MSG_NOSIGNAL)
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = (size_t)iovcnt;
+    return sendmsg(fd, &msg, MSG_NOSIGNAL);
+#else
+    return writev(fd, iov, iovcnt);
+#endif
+}
+
+/* Validates a Lean path string and builds a sockaddr_un without truncating. */
+static int make_sockaddr(b_lean_obj_arg path, struct sockaddr_un * sa, socklen_t * salen, size_t * out_len) {
+    size_t n = lean_string_size(path) - 1;
+    char const * cstr = lean_string_cstr(path);
+    if (n == 0 || n >= sizeof(sa->sun_path) || memchr(cstr, 0, n) != NULL) {
+        return EINVAL;
+    }
+    memset(sa, 0, sizeof(*sa));
+    sa->sun_family = AF_UNIX;
+    memcpy(sa->sun_path, cstr, n);
+    sa->sun_path[n] = '\0';
+    *salen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1);
+    if (out_len != NULL) {
+        *out_len = n;
+    }
+    return 0;
+}
+
+static char * copy_cstr(char const * s, size_t len) {
+    char * copy = malloc(len + 1);
+    if (copy == NULL) {
+        return NULL;
+    }
+    memcpy(copy, s, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+/* Extracts a pathname from raw sockaddr_un bytes (with len <= buf_cap), returning
+ * none for unnamed or Linux abstract-namespace sockets. */
+static lean_obj_res extract_unix_path(char const * addr_bytes, socklen_t len) {
+    size_t hdr = offsetof(struct sockaddr_un, sun_path);
+    if ((size_t)len <= hdr) {
+        return mk_option_none();
+    }
+    char const * path = addr_bytes + hdr;
+    size_t avail = (size_t)len - hdr;
+    if (avail == 0 || path[0] == '\0') {
+        return mk_option_none();
+    }
+    size_t slen = strnlen(path, avail);
+    if (slen == 0) {
+        return mk_option_none();
+    }
+    return mk_option_some(lean_mk_string_from_bytes(path, slen));
+}
+
 /* =========================================================================
- * Attaching to the runtime's loop
+ * Pipe state and reactor data structures
  * ========================================================================= */
 
+enum read_kind {
+    READ_NONE = 0,
+    READ_DATA,
+    READ_WAIT
+};
+
+enum accept_kind {
+    ACCEPT_NONE = 0,
+    ACCEPT_CONN,
+    ACCEPT_WAIT
+};
+
+enum completion_kind {
+    COMP_UNIT,       /* Resolve `promise` with Except IO.Error Unit (`err`). */
+    COMP_WRITE,      /* Resolve `promise` with Except IO.Error Unit, dec `obj`, free node (write_req). */
+    COMP_READ,       /* Resolve `promise` with Except IO.Error (Option ByteArray). */
+    COMP_WAIT_READ,  /* Resolve `promise` with Except IO.Error Bool (`flag`). */
+    COMP_ACCEPT,     /* Resolve `promise` with Except IO.Error Pipe (`fd` or `err`). */
+    COMP_DROP        /* Release `obj` without resolving any promise. */
+};
+
+/* Intrusive completion node. Embedded in `write_req` and in each `domino_pipe`'s
+ * fixed operation slots so recording a completion never allocates or fails. */
+typedef struct comp_node {
+    struct comp_node * next;
+    enum completion_kind kind;
+    lean_object * promise;
+    lean_object * obj;
+    int err;
+    int fd;
+    bool flag;
+} comp_node;
+
+typedef struct {
+    comp_node * head;
+    comp_node * tail;
+} comp_list;
+
+typedef struct write_req {
+    comp_node comp;          /* Must be first so COMP_WRITE can free(node) directly. */
+    struct write_req * next;
+    lean_object * data;      /* Array ByteArray (marked MT) */
+    lean_object * promise;   /* IO.Promise (Except IO.Error Unit) */
+    size_t count;            /* Number of ByteArrays in `data` */
+    size_t buf_idx;          /* Current ByteArray index */
+    size_t buf_off;          /* Offset within current ByteArray */
+} write_req;
+
+typedef struct domino_pipe {
+    int fd;
+    char * bound_path;       /* Path created by `bind`; unlinked on close/finalize. */
+
+    /* Pending connect. */
+    bool connecting;
+    bool connected;
+    lean_object * connect_promise;
+
+    /* Single pending read or waitReadable slot. */
+    enum read_kind read_kind;
+    lean_object * read_promise;
+    size_t read_max_size;
+
+    /* Single pending accept or waitAcceptable slot. */
+    enum accept_kind accept_kind;
+    lean_object * accept_promise;
+
+    /* FIFO write queue. */
+    write_req * write_head;
+    write_req * write_tail;
+
+    /* Pending shutdown (runs once connect and write queue drain). */
+    bool shutdown_requested;
+    lean_object * shutdown_promise;
+
+    bool listening;
+    bool closed;
+    bool closed_done;
+
+    /* Active reactor list membership. While `in_reactor` is true, the reactor
+     * holds one reference to `self` (the Lean external object). */
+    bool in_reactor;
+    bool polled;
+    lean_object * self;
+    struct domino_pipe * prev_active;
+    struct domino_pipe * next_active;
+
+    /* Embedded completion nodes owned exclusively by the reactor thread during a tick. */
+    comp_node comp_connect;
+    comp_node comp_read;
+    comp_node comp_accept;
+    comp_node comp_shutdown;
+    comp_node comp_drop;
+
+    /* Intrusive link for allocation-free finalization queue. */
+    struct domino_pipe * finalize_next;
+} domino_pipe;
+
 static lean_external_class * g_pipe_class;
+
+/* Lazy reactor startup synchronization. */
+static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool g_reactor_started;
+
+/* Reactor state mutex. Golden rule: NEVER call lean_dec or lean_io_promise_resolve
+ * while holding `g_reactor_mutex`, so finalizers and (sync := true) continuations
+ * can freely interact with domino without deadlocking. */
+static pthread_mutex_t g_reactor_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_poll_done_cond = PTHREAD_COND_INITIALIZER;
+static bool g_in_poll;
+static domino_pipe * g_active_head;
+static domino_pipe * g_active_tail;
+static size_t g_active_count;
+
+/* Pre-allocated initial poll snapshot transferred to the reactor thread on start. */
+static struct pollfd * g_init_pollfds;
+static domino_pipe ** g_init_poll_sockets;
+static size_t g_init_poll_cap;
+
+/* Self-pipe wake-up channel. */
+static int g_wake_rd = -1;
+static int g_wake_wr = -1;
+
+/* Leaf mutex for finalizers: never held across syscalls or Lean calls. */
+static pthread_mutex_t g_finalize_mutex = PTHREAD_MUTEX_INITIALIZER;
+static domino_pipe * g_finalize_head;
+
+static _Thread_local bool t_on_reactor_thread;
+
 static void pipe_finalizer(void * ptr);
 static void pipe_foreach(void * ptr, b_lean_obj_arg f);
+static lean_obj_res pipe_make_with_fd(int fd, bool connected, int * out_err);
 
-/* Domino.Internal.Attach.attached : BaseIO Bool */
-LEAN_EXPORT uint8_t domino_attached(void) {
-    return atomic_load(&g_attached);
+static domino_pipe * to_pipe(b_lean_obj_arg o) {
+    return (domino_pipe *)lean_get_external_data(o);
 }
 
-/* Domino.Internal.Attach.nextGeneration : BaseIO UInt64 */
-LEAN_EXPORT uint64_t domino_attach_next_generation(void) {
-    return atomic_fetch_add(&g_generation, 1) + 1;
+static void wake_reactor(void) {
+    uint8_t byte = 1;
+    ssize_t n;
+    do {
+        n = write(g_wake_wr, &byte, 1);
+    } while (n < 0 && errno == EINTR);
 }
 
-/* Domino.Internal.Attach.arm (gen : UInt64) : BaseIO Unit */
-LEAN_EXPORT lean_obj_res domino_attach_arm(uint64_t gen) {
-    atomic_store(&g_armed, gen);
-    return lean_box(0);
+static bool pipe_has_pending_ops(domino_pipe const * p) {
+    return p->connecting
+        || p->read_promise != NULL
+        || p->accept_promise != NULL
+        || p->write_head != NULL
+        || p->shutdown_promise != NULL;
 }
 
-/*
- * Domino.Internal.Attach.attachOnLoop (gen : UInt64) : IO Bool
- *
- * Called from a `(sync := true)` continuation on the timer promise of attempt
- * `gen`. That continuation runs on the loop thread, inside the timer callback,
- * unless the promise was already resolved when it was attached. Then it runs
- * inline in the attaching thread, before `arm gen` returns. So if `gen` is
- * armed, this is the loop thread. Otherwise this returns `false`, and the
- * caller tries again.
- */
-LEAN_EXPORT lean_obj_res domino_attach_on_loop(uint64_t gen) {
-    if (atomic_load(&g_attached)) {
-        return lean_io_result_mk_ok(lean_box(1));
+/* Must be called with `g_reactor_mutex` held. If `p` leaves the active list,
+ * the reactor's reference to `p->self` is returned in `*out_dec_self` to be
+ * released after unlocking `g_reactor_mutex`. */
+static void reactor_sync_pipe(domino_pipe * p, lean_object * socket, lean_object ** out_dec_self) {
+    bool need = !p->closed && pipe_has_pending_ops(p);
+    if (need && !p->in_reactor) {
+        lean_inc(socket);
+        p->self = socket;
+        p->in_reactor = true;
+        p->prev_active = g_active_tail;
+        p->next_active = NULL;
+        if (g_active_tail != NULL) {
+            g_active_tail->next_active = p;
+        } else {
+            g_active_head = p;
+        }
+        g_active_tail = p;
+        g_active_count++;
+    } else if (!need && p->in_reactor) {
+        if (p->prev_active != NULL) {
+            p->prev_active->next_active = p->next_active;
+        } else {
+            g_active_head = p->next_active;
+        }
+        if (p->next_active != NULL) {
+            p->next_active->prev_active = p->prev_active;
+        } else {
+            g_active_tail = p->prev_active;
+        }
+        p->prev_active = NULL;
+        p->next_active = NULL;
+        p->in_reactor = false;
+        *out_dec_self = p->self;
+        p->self = NULL;
+        g_active_count--;
+    }
+}
+
+/* =========================================================================
+ * Allocation-free reactor completion batching
+ * ========================================================================= */
+
+static void comp_push(comp_list * list, comp_node * node) {
+    node->next = NULL;
+    if (list->tail != NULL) {
+        list->tail->next = node;
+    } else {
+        list->head = node;
+    }
+    list->tail = node;
+}
+
+static void comp_dispatch_all(comp_list * list) {
+    comp_node * node = list->head;
+    list->head = NULL;
+    list->tail = NULL;
+
+    while (node != NULL) {
+        comp_node * next = node->next;
+        comp_node c = *node;
+        if (c.kind == COMP_WRITE) {
+            free(node);
+        }
+
+        switch (c.kind) {
+        case COMP_UNIT:
+            resolve_errno(c.err, c.promise);
+            lean_dec(c.promise);
+            break;
+        case COMP_WRITE:
+            resolve_errno(c.err, c.promise);
+            lean_dec(c.promise);
+            dec_opt(c.obj);
+            break;
+        case COMP_READ:
+            if (c.err != 0) {
+                resolve(mk_except_err(lean_decode_io_error(c.err, NULL)), c.promise);
+                dec_opt(c.obj);
+            } else if (c.obj != NULL) {
+                resolve(mk_except_ok(mk_option_some(c.obj)), c.promise);
+            } else {
+                resolve(mk_except_ok(mk_option_none()), c.promise);
+            }
+            lean_dec(c.promise);
+            break;
+        case COMP_WAIT_READ:
+            if (c.err != 0) {
+                resolve(mk_except_err(lean_decode_io_error(c.err, NULL)), c.promise);
+            } else {
+                resolve(mk_except_ok(lean_box(c.flag ? 1 : 0)), c.promise);
+            }
+            lean_dec(c.promise);
+            break;
+        case COMP_ACCEPT:
+            if (c.err != 0) {
+                resolve(mk_except_err(lean_decode_io_error(c.err, NULL)), c.promise);
+            } else {
+                int mk_err = 0;
+                lean_object * client = pipe_make_with_fd(c.fd, true, &mk_err);
+                if (client != NULL) {
+                    resolve(mk_except_ok(client), c.promise);
+                } else {
+                    close(c.fd);
+                    resolve(mk_except_err(lean_decode_io_error(mk_err, NULL)), c.promise);
+                }
+            }
+            lean_dec(c.promise);
+            break;
+        case COMP_DROP:
+            dec_opt(c.obj);
+            break;
+        }
+        node = next;
+    }
+}
+
+/* =========================================================================
+ * Reactor I/O handlers (all run on the reactor thread under g_reactor_mutex)
+ * ========================================================================= */
+
+static void complete_write_req(write_req * w, int err, comp_list * comps) {
+    w->comp = (comp_node){
+        .kind = COMP_WRITE,
+        .promise = w->promise,
+        .obj = w->data,
+        .err = err
+    };
+    comp_push(comps, &w->comp);
+}
+
+static void fail_pending_read(domino_pipe * p, int err, comp_list * comps) {
+    if (p->read_promise == NULL) {
+        return;
+    }
+    lean_object * rp = p->read_promise;
+    enum read_kind rk = p->read_kind;
+    p->read_promise = NULL;
+    p->read_kind = READ_NONE;
+    p->comp_read = (comp_node){
+        .kind = (rk == READ_WAIT ? COMP_WAIT_READ : COMP_READ),
+        .promise = rp,
+        .err = err
+    };
+    comp_push(comps, &p->comp_read);
+}
+
+static void fail_queued_writes_and_shutdown(domino_pipe * p, int err, comp_list * comps) {
+    while (p->write_head != NULL) {
+        write_req * w = p->write_head;
+        p->write_head = w->next;
+        complete_write_req(w, err, comps);
+    }
+    p->write_tail = NULL;
+
+    if (p->shutdown_promise != NULL) {
+        lean_object * sp = p->shutdown_promise;
+        p->shutdown_promise = NULL;
+        p->shutdown_requested = false;
+        p->comp_shutdown = (comp_node){
+            .kind = COMP_UNIT,
+            .promise = sp,
+            .err = err
+        };
+        comp_push(comps, &p->comp_shutdown);
+    }
+}
+
+static void maybe_finish_shutdown(domino_pipe * p, comp_list * comps) {
+    if (p->shutdown_promise == NULL || p->connecting || p->write_head != NULL) {
+        return;
+    }
+    int err = 0;
+    if (shutdown(p->fd, SHUT_WR) < 0) {
+        err = errno;
+        p->shutdown_requested = false;
+    }
+    lean_object * sp = p->shutdown_promise;
+    p->shutdown_promise = NULL;
+    p->comp_shutdown = (comp_node){
+        .kind = COMP_UNIT,
+        .promise = sp,
+        .err = err
+    };
+    comp_push(comps, &p->comp_shutdown);
+}
+
+static void flush_writes(domino_pipe * p, comp_list * comps) {
+    while (p->write_head != NULL) {
+        write_req * w = p->write_head;
+
+        /* Skip any empty ByteArray segments. */
+        while (w->buf_idx < w->count) {
+            lean_object * ba = lean_array_get_core(w->data, w->buf_idx);
+            if (w->buf_off < lean_sarray_size(ba)) {
+                break;
+            }
+            w->buf_idx++;
+            w->buf_off = 0;
+        }
+
+        if (w->buf_idx == w->count) {
+            p->write_head = w->next;
+            if (p->write_head == NULL) {
+                p->write_tail = NULL;
+            }
+            complete_write_req(w, 0, comps);
+            continue;
+        }
+
+        struct iovec iov[DOMINO_MAX_IOV];
+        int iovcnt = 0;
+        for (size_t idx = w->buf_idx; idx < w->count && iovcnt < DOMINO_MAX_IOV; idx++) {
+            lean_object * ba = lean_array_get_core(w->data, idx);
+            size_t len = lean_sarray_size(ba);
+            size_t off = (idx == w->buf_idx) ? w->buf_off : 0;
+            if (off < len) {
+                iov[iovcnt].iov_base = (uint8_t *)lean_sarray_cptr(ba) + off;
+                iov[iovcnt].iov_len = len - off;
+                iovcnt++;
+            }
+        }
+
+        ssize_t n;
+        do {
+            n = socket_writev(p->fd, iov, iovcnt);
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            int err = errno;
+            if (is_wouldblock(err)) {
+                return;
+            }
+            p->write_head = w->next;
+            if (p->write_head == NULL) {
+                p->write_tail = NULL;
+            }
+            complete_write_req(w, err, comps);
+            continue;
+        }
+
+        size_t written = (size_t)n;
+        while (written > 0 && w->buf_idx < w->count) {
+            lean_object * ba = lean_array_get_core(w->data, w->buf_idx);
+            size_t rem = lean_sarray_size(ba) - w->buf_off;
+            if (written < rem) {
+                w->buf_off += written;
+                written = 0;
+            } else {
+                written -= rem;
+                w->buf_idx++;
+                w->buf_off = 0;
+            }
+        }
+    }
+}
+
+static void handle_connect(domino_pipe * p, comp_list * comps) {
+    int so_err = 0;
+    socklen_t len = sizeof(so_err);
+    if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0) {
+        so_err = errno;
     }
 
-    if (atomic_load(&g_armed) != gen) {
-        return lean_io_result_mk_ok(lean_box(0));
+    p->connecting = false;
+    lean_object * cp = p->connect_promise;
+    p->connect_promise = NULL;
+
+    if (so_err == 0) {
+        p->connected = true;
     }
 
-    /* libuv keeps its ABI within a major version, and these headers must not
-     * be newer than the library they are used with. */
-    unsigned runtime = uv_version();
-    if ((runtime >> 16) != UV_VERSION_MAJOR || runtime < (unsigned)UV_VERSION_HEX) {
-        return io_user_error("domino: the Lean runtime's libuv version does not match the vendored libuv headers");
+    p->comp_connect = (comp_node){
+        .kind = COMP_UNIT,
+        .promise = cp,
+        .err = so_err
+    };
+    comp_push(comps, &p->comp_connect);
+
+    if (so_err == 0) {
+        if (p->write_head != NULL) {
+            flush_writes(p, comps);
+        }
+        maybe_finish_shutdown(p, comps);
+    } else {
+        fail_queued_writes_and_shutdown(p, so_err, comps);
+        fail_pending_read(p, so_err, comps);
+    }
+}
+
+static void handle_read(domino_pipe * p, uint8_t * scratch, size_t scratch_size, comp_list * comps) {
+    if (p->read_kind == READ_DATA) {
+        size_t to_read = p->read_max_size < scratch_size ? p->read_max_size : scratch_size;
+        ssize_t n;
+        do {
+            n = read(p->fd, scratch, to_read);
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            int err = errno;
+            if (is_wouldblock(err)) {
+                return;
+            }
+            lean_object * rp = p->read_promise;
+            p->read_promise = NULL;
+            p->read_kind = READ_NONE;
+            p->comp_read = (comp_node){
+                .kind = COMP_READ,
+                .promise = rp,
+                .err = err
+            };
+            comp_push(comps, &p->comp_read);
+            return;
+        }
+
+        lean_object * rp = p->read_promise;
+        p->read_promise = NULL;
+        p->read_kind = READ_NONE;
+
+        if (n == 0) {
+            p->comp_read = (comp_node){
+                .kind = COMP_READ,
+                .promise = rp,
+                .obj = NULL,
+                .err = 0
+            };
+            comp_push(comps, &p->comp_read);
+        } else {
+            lean_object * bytes = lean_alloc_sarray(1, (size_t)n, (size_t)n);
+            memcpy(lean_sarray_cptr(bytes), scratch, (size_t)n);
+            p->comp_read = (comp_node){
+                .kind = COMP_READ,
+                .promise = rp,
+                .obj = bytes,
+                .err = 0
+            };
+            comp_push(comps, &p->comp_read);
+        }
+    } else if (p->read_kind == READ_WAIT) {
+        uint8_t byte;
+        ssize_t n;
+        do {
+            n = recv(p->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            int err = errno;
+            if (is_wouldblock(err)) {
+                return;
+            }
+            lean_object * rp = p->read_promise;
+            p->read_promise = NULL;
+            p->read_kind = READ_NONE;
+            p->comp_read = (comp_node){
+                .kind = COMP_WAIT_READ,
+                .promise = rp,
+                .err = err
+            };
+            comp_push(comps, &p->comp_read);
+            return;
+        }
+
+        lean_object * rp = p->read_promise;
+        p->read_promise = NULL;
+        p->read_kind = READ_NONE;
+        p->comp_read = (comp_node){
+            .kind = COMP_WAIT_READ,
+            .promise = rp,
+            .flag = (n > 0),
+            .err = 0
+        };
+        comp_push(comps, &p->comp_read);
+    }
+}
+
+static void handle_accept(domino_pipe * p, comp_list * comps) {
+    if (p->accept_kind == ACCEPT_CONN) {
+        int err = 0;
+        int cfd = accept_unix_socket(p->fd, &err);
+        if (cfd < 0 && is_wouldblock(err)) {
+            return;
+        }
+        lean_object * ap = p->accept_promise;
+        p->accept_promise = NULL;
+        p->accept_kind = ACCEPT_NONE;
+        p->comp_accept = (comp_node){
+            .kind = COMP_ACCEPT,
+            .promise = ap,
+            .fd = cfd,
+            .err = (cfd >= 0 ? 0 : err)
+        };
+        comp_push(comps, &p->comp_accept);
+    } else if (p->accept_kind == ACCEPT_WAIT) {
+        /* Recheck readiness in case the slot was cancelled, drained by tryAccept,
+         * and rearmed after poll(2) returned. */
+        struct pollfd pfd = { .fd = p->fd, .events = POLLIN, .revents = 0 };
+        int pr;
+        do {
+            pr = poll(&pfd, 1, 0);
+        } while (pr < 0 && errno == EINTR);
+        if (pr == 0 || (pr > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP)) == 0)) {
+            return;
+        }
+        lean_object * ap = p->accept_promise;
+        p->accept_promise = NULL;
+        p->accept_kind = ACCEPT_NONE;
+        p->comp_accept = (comp_node){
+            .kind = COMP_UNIT,
+            .promise = ap,
+            .err = 0
+        };
+        comp_push(comps, &p->comp_accept);
+    }
+}
+
+static void fail_all_on_nval(domino_pipe * p, comp_list * comps) {
+    if (p->connecting) {
+        p->connecting = false;
+        lean_object * cp = p->connect_promise;
+        p->connect_promise = NULL;
+        p->comp_connect = (comp_node){ .kind = COMP_UNIT, .promise = cp, .err = EBADF };
+        comp_push(comps, &p->comp_connect);
+    }
+    fail_pending_read(p, EBADF, comps);
+    if (p->accept_promise != NULL) {
+        lean_object * ap = p->accept_promise;
+        enum accept_kind ak = p->accept_kind;
+        p->accept_promise = NULL;
+        p->accept_kind = ACCEPT_NONE;
+        p->comp_accept = (comp_node){
+            .kind = (ak == ACCEPT_CONN ? COMP_ACCEPT : COMP_UNIT),
+            .promise = ap,
+            .fd = -1,
+            .err = EBADF
+        };
+        comp_push(comps, &p->comp_accept);
+    }
+    fail_queued_writes_and_shutdown(p, EBADF, comps);
+}
+
+static void drain_wake_pipe(void) {
+    uint8_t buf[64];
+    for (;;) {
+        ssize_t n = read(g_wake_rd, buf, sizeof(buf));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+static void drain_finalized_pipes(void) {
+    pthread_mutex_lock(&g_finalize_mutex);
+    domino_pipe * list = g_finalize_head;
+    g_finalize_head = NULL;
+    pthread_mutex_unlock(&g_finalize_mutex);
+
+    while (list != NULL) {
+        domino_pipe * p = list;
+        list = p->finalize_next;
+        /* Unlink before closing so another listener cannot bind the path before unlink. */
+        if (p->bound_path != NULL) {
+            unlink(p->bound_path);
+            free(p->bound_path);
+            p->bound_path = NULL;
+        }
+        if (p->fd >= 0) {
+            close(p->fd);
+            p->fd = -1;
+        }
+        free(p);
+    }
+}
+
+/* =========================================================================
+ * Reactor thread loop and lazy initialization
+ * ========================================================================= */
+
+/* Computes the maximum poll(2) nfds (including the wake pipe) accepted by this OS. */
+static size_t initial_poll_limit(void) {
+    size_t limit = SIZE_MAX;
+#if defined(__APPLE__) && defined(OPEN_MAX)
+    if ((size_t)OPEN_MAX < limit) {
+        limit = (size_t)OPEN_MAX;
+    }
+#endif
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur >= 2) {
+        if ((size_t)rl.rlim_cur < limit) {
+            limit = (size_t)rl.rlim_cur;
+        }
+    }
+    return limit < 2 ? 2 : limit;
+}
+
+static void * reactor_main(void * arg) {
+    (void)arg;
+    t_on_reactor_thread = true;
+
+    struct pollfd * pollfds = g_init_pollfds;
+    domino_pipe ** poll_sockets = g_init_poll_sockets;
+    size_t poll_cap = g_init_poll_cap;
+    size_t poll_limit = initial_poll_limit();
+    comp_list comps = { NULL, NULL };
+
+    uint8_t * scratch = malloc(DOMINO_READ_SCRATCH_SIZE);
+    size_t scratch_size = DOMINO_READ_SCRATCH_SIZE;
+    uint8_t fallback_scratch[4096];
+    if (scratch == NULL) {
+        scratch = fallback_scratch;
+        scratch_size = sizeof(fallback_scratch);
     }
 
-    /* The runtime's loop always has work: its own wake-up handle. A loop with
-     * none is a second copy of libuv, linked into this shim's library, whose
-     * loop no thread runs. */
-    if (!uv_loop_alive(uv_default_loop())) {
-        return io_user_error("domino: the shim is linked against its own copy of libuv instead of the Lean runtime's");
+    for (;;) {
+        drain_finalized_pipes();
+
+        pthread_mutex_lock(&g_reactor_mutex);
+        size_t need = g_active_count + 1;
+        if (need > poll_limit) {
+            need = poll_limit;
+        }
+        if (need > poll_cap) {
+            size_t next_cap = poll_cap;
+            while (next_cap < need) {
+                next_cap *= 2;
+            }
+            if (next_cap > poll_limit) {
+                next_cap = poll_limit;
+            }
+            struct pollfd * next_fds = realloc(pollfds, next_cap * sizeof(struct pollfd));
+            domino_pipe ** next_socks = realloc(poll_sockets, next_cap * sizeof(domino_pipe *));
+            if (next_fds != NULL) {
+                pollfds = next_fds;
+            }
+            if (next_socks != NULL) {
+                poll_sockets = next_socks;
+            }
+            if (next_fds != NULL && next_socks != NULL) {
+                poll_cap = next_cap;
+            }
+        }
+
+        size_t max_nfds = poll_cap < poll_limit ? poll_cap : poll_limit;
+        pollfds[0].fd = g_wake_rd;
+        pollfds[0].events = POLLIN;
+        pollfds[0].revents = 0;
+        poll_sockets[0] = NULL;
+        size_t nfds = 1;
+        bool truncated = false;
+
+        domino_pipe * s = g_active_head;
+        for (; s != NULL; s = s->next_active) {
+            if (s->closed || s->fd < 0) {
+                continue;
+            }
+            short events = 0;
+            if (s->read_promise != NULL || s->accept_promise != NULL) {
+                events |= POLLIN;
+            }
+            if (s->connecting || s->write_head != NULL) {
+                events |= POLLOUT;
+            }
+            if (events == 0) {
+                continue;
+            }
+            if (nfds == max_nfds) {
+                truncated = true;
+                break;
+            }
+            s->polled = true;
+            pollfds[nfds].fd = s->fd;
+            pollfds[nfds].events = events;
+            pollfds[nfds].revents = 0;
+            poll_sockets[nfds] = s;
+            nfds++;
+        }
+
+        /* When not all active sockets fit in `pollfds` (OS poll limit or OOM), rotate
+         * the active list so omitted sockets move to the front and poll with a bounded timeout. */
+        if (truncated && s != NULL && s != g_active_head) {
+            domino_pipe * old_head = g_active_head;
+            domino_pipe * new_tail = s->prev_active;
+            s->prev_active = NULL;
+            new_tail->next_active = NULL;
+            g_active_tail->next_active = old_head;
+            old_head->prev_active = g_active_tail;
+            g_active_head = s;
+            g_active_tail = new_tail;
+        }
+
+        g_in_poll = true;
+        pthread_mutex_unlock(&g_reactor_mutex);
+
+        int timeout_ms = truncated ? DOMINO_OOM_POLL_TIMEOUT_MS : -1;
+        int nready = poll(pollfds, (nfds_t)nfds, timeout_ms);
+        int poll_err = (nready < 0) ? errno : 0;
+
+        if (nready > 0 && (pollfds[0].revents & POLLIN) != 0) {
+            drain_wake_pipe();
+        }
+
+        pthread_mutex_lock(&g_reactor_mutex);
+        g_in_poll = false;
+        for (size_t i = 1; i < nfds; i++) {
+            poll_sockets[i]->polled = false;
+        }
+        pthread_cond_broadcast(&g_poll_done_cond);
+
+        if (nready > 0) {
+            for (size_t i = 1; i < nfds; i++) {
+                short revents = pollfds[i].revents;
+                if (revents == 0) {
+                    continue;
+                }
+                domino_pipe * cur = poll_sockets[i];
+                if (cur->closed || cur->fd < 0) {
+                    continue;
+                }
+
+                if (revents & POLLNVAL) {
+                    fail_all_on_nval(cur, &comps);
+                } else {
+                    if (cur->connecting && (revents & (POLLOUT | POLLERR | POLLHUP))) {
+                        handle_connect(cur, &comps);
+                    } else if (!cur->connecting && cur->write_head != NULL &&
+                               (revents & (POLLOUT | POLLERR | POLLHUP))) {
+                        flush_writes(cur, &comps);
+                        maybe_finish_shutdown(cur, &comps);
+                    }
+
+                    if (cur->read_promise != NULL && (revents & (POLLIN | POLLERR | POLLHUP))) {
+                        handle_read(cur, scratch, scratch_size, &comps);
+                    }
+                    if (cur->accept_promise != NULL && (revents & (POLLIN | POLLERR | POLLHUP))) {
+                        handle_accept(cur, &comps);
+                    }
+                }
+
+                lean_object * dec_self = NULL;
+                reactor_sync_pipe(cur, cur->self, &dec_self);
+                if (dec_self != NULL) {
+                    cur->comp_drop = (comp_node){ .kind = COMP_DROP, .obj = dec_self };
+                    comp_push(&comps, &cur->comp_drop);
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_reactor_mutex);
+
+        comp_dispatch_all(&comps);
+
+        if (nready < 0) {
+            if (poll_err == EINVAL) {
+                size_t os_limit = initial_poll_limit();
+                if (os_limit < nfds) {
+                    poll_limit = os_limit;
+                } else if (nfds > 2) {
+                    poll_limit = nfds / 2;
+                    if (poll_limit < 2) {
+                        poll_limit = 2;
+                    }
+                } else {
+                    struct timespec ts = { 0, DOMINO_OOM_POLL_TIMEOUT_MS * 1000000L };
+                    nanosleep(&ts, NULL);
+                }
+            } else if (poll_err != EINTR) {
+                struct timespec ts = { 0, DOMINO_OOM_POLL_TIMEOUT_MS * 1000000L };
+                nanosleep(&ts, NULL);
+            }
+        } else if (truncated) {
+            size_t os_limit = initial_poll_limit();
+            if (os_limit > poll_limit) {
+                poll_limit = os_limit;
+            }
+        }
     }
 
-    g_pipe_class = lean_register_external_class(pipe_finalizer, pipe_foreach);
+    return NULL;
+}
 
-    int result = uv_async_init(uv_default_loop(), &g_async, drain);
-    if (result != 0) {
-        return io_uv_error(result);
+static int start_reactor_locked(void) {
+    if (g_pipe_class == NULL) {
+        g_pipe_class = lean_register_external_class(pipe_finalizer, pipe_foreach);
     }
-    /* Not counted as work of the loop, like the runtime's own wake-up handle. */
-    uv_unref((uv_handle_t *)&g_async);
 
-    t_on_loop_thread = true;
-    atomic_store(&g_attached, true);
-    return lean_io_result_mk_ok(lean_box(1));
+    struct pollfd * pollfds = malloc(DOMINO_INITIAL_POLL_CAP * sizeof(struct pollfd));
+    domino_pipe ** poll_sockets = malloc(DOMINO_INITIAL_POLL_CAP * sizeof(domino_pipe *));
+    if (pollfds == NULL || poll_sockets == NULL) {
+        free(pollfds);
+        free(poll_sockets);
+        return ENOMEM;
+    }
+
+    int fds[2];
+    if (pipe(fds) < 0) {
+        int err = errno;
+        free(pollfds);
+        free(poll_sockets);
+        return err;
+    }
+    int err = set_cloexec_nonblock(fds[0]);
+    if (err == 0) {
+        err = set_cloexec_nonblock(fds[1]);
+    }
+    if (err != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        free(pollfds);
+        free(poll_sockets);
+        return err;
+    }
+
+    g_wake_rd = fds[0];
+    g_wake_wr = fds[1];
+    g_init_pollfds = pollfds;
+    g_init_poll_sockets = poll_sockets;
+    g_init_poll_cap = DOMINO_INITIAL_POLL_CAP;
+
+    pthread_attr_t attr;
+    err = pthread_attr_init(&attr);
+    if (err != 0) {
+        close(g_wake_rd);
+        close(g_wake_wr);
+        g_wake_rd = g_wake_wr = -1;
+        free(pollfds);
+        free(poll_sockets);
+        g_init_pollfds = NULL;
+        g_init_poll_sockets = NULL;
+        g_init_poll_cap = 0;
+        return err;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+    pthread_t thread;
+    err = pthread_create(&thread, &attr, reactor_main, NULL);
+    pthread_attr_destroy(&attr);
+    if (err != 0) {
+        close(g_wake_rd);
+        close(g_wake_wr);
+        g_wake_rd = g_wake_wr = -1;
+        free(pollfds);
+        free(poll_sockets);
+        g_init_pollfds = NULL;
+        g_init_poll_sockets = NULL;
+        g_init_poll_cap = 0;
+        return err;
+    }
+    return 0;
+}
+
+static int ensure_reactor(void) {
+    if (atomic_load_explicit(&g_reactor_started, memory_order_acquire)) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_init_mutex);
+    if (atomic_load_explicit(&g_reactor_started, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_init_mutex);
+        return 0;
+    }
+    int err = start_reactor_locked();
+    if (err == 0) {
+        atomic_store_explicit(&g_reactor_started, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_init_mutex);
+    return err;
 }
 
 /* =========================================================================
  * Pipe objects
  * ========================================================================= */
 
-/* An operation in flight on a pipe: its promise and an optional payload. The
- * loop holds a reference to the pipe exactly while `promise` is set. */
-typedef struct {
-    lean_object * promise;
-    lean_object * payload;
-} pending_op;
-
-static bool op_pending(pending_op const * op) {
-    return op->promise != NULL;
-}
-
-static pending_op op_take(pending_op * op) {
-    pending_op r = *op;
-    op->promise = NULL;
-    op->payload = NULL;
-    return r;
-}
-
-static void op_release(pending_op op) {
-    dec_opt(op.promise);
-    dec_opt(op.payload);
-}
-
-typedef struct {
-    uv_pipe_t   uv;
-    pending_op  read;                 /* `recv?` (payload: the buffer) or `waitReadable` (none). */
-    pending_op  accept;               /* `accept` (payload: the client) or `waitAcceptable` (none). */
-    lean_object * promise_shutdown;   /* The pending `shutdown`. */
-    bool        shutdown_requested;   /* Whether `uv_shutdown` was already requested. */
-    bool        listening;            /* Whether `uv_listen` succeeded. */
-    bool        closed;               /* Whether `close` closed the handle. Every later operation fails. */
-    bool        connecting;           /* Whether a `connect` is pending. */
-    unsigned    pending_connections;  /* Connections reported by the listen callback and not yet accepted. */
-} domino_pipe;
-
-static domino_pipe * to_pipe(b_lean_obj_arg o) {
-    return (domino_pipe *)lean_get_external_data(o);
-}
-
 static void pipe_foreach(void * ptr, b_lean_obj_arg f) {
     domino_pipe * p = (domino_pipe *)ptr;
     lean_object * refs[] = {
-        p->read.promise, p->read.payload, p->accept.promise, p->accept.payload, p->promise_shutdown
+        p->connect_promise, p->read_promise, p->accept_promise, p->shutdown_promise
     };
     for (size_t i = 0; i < sizeof(refs) / sizeof(refs[0]); i++) {
         if (refs[i] != NULL) {
@@ -418,70 +1249,60 @@ static void pipe_foreach(void * ptr, b_lean_obj_arg f) {
             lean_dec(lean_apply_1(f, refs[i]));
         }
     }
+    for (write_req * w = p->write_head; w != NULL; w = w->next) {
+        lean_object * wrefs[] = { w->data, w->promise };
+        for (size_t i = 0; i < 2; i++) {
+            if (wrefs[i] != NULL) {
+                lean_inc(f);
+                lean_inc(wrefs[i]);
+                lean_dec(lean_apply_1(f, wrefs[i]));
+            }
+        }
+    }
 }
 
-static void close_freed_pipe_cb(uv_handle_t * handle) {
-    free(handle->data);
-}
-
-/* Runs on the loop thread for a pipe whose Lean object was freed before
- * `close`. Like `close`, `uv_close` removes the socket file `bind` created. */
-static void close_freed_pipe(void * arg) {
-    domino_pipe * p = (domino_pipe *)arg;
-    /* No callback reads `data` as the Lean object after `uv_close`. */
-    p->uv.data = p;
-    uv_close((uv_handle_t *)&p->uv, close_freed_pipe_cb);
-}
-
+/* Finalizers may run on any thread, including the reactor thread during lean_dec.
+ * Queue the pipe for cleanup and free on the reactor thread using the intrusive
+ * link so finalization never blocks, allocates, or deadlocks. */
 static void pipe_finalizer(void * ptr) {
     domino_pipe * p = (domino_pipe *)ptr;
-
-    /* `close` held the pipe until its close callback, so the handle is already fully closed. */
-    if (p->closed) {
-        free(p);
-        return;
-    }
-
-    /* A finalizer may run on a thread that holds the runtime's mutex, so it
-     * must not wait for the loop. Without memory to queue the close, leak the
-     * handle rather than touch the loop from here. */
-    (void)loop_post(close_freed_pipe, p);
+    pthread_mutex_lock(&g_finalize_mutex);
+    p->finalize_next = g_finalize_head;
+    g_finalize_head = p;
+    pthread_mutex_unlock(&g_finalize_mutex);
+    wake_reactor();
 }
 
-/* Creates a pipe. Must be called with the loop held. */
-static lean_obj_res pipe_make(int * error) {
+static lean_obj_res pipe_make_with_fd(int fd, bool connected, int * out_err) {
     domino_pipe * p = calloc(1, sizeof(domino_pipe));
     if (p == NULL) {
-        *error = UV_ENOMEM;
+        *out_err = ENOMEM;
         return NULL;
     }
-
-    int result = uv_pipe_init(uv_default_loop(), &p->uv, 0);
-    if (result != 0) {
-        free(p);
-        *error = result;
-        return NULL;
-    }
+    p->fd = fd;
+    p->connected = connected;
 
     lean_object * obj = lean_alloc_external(g_pipe_class, p);
     lean_mark_mt(obj);
-    p->uv.data = obj;
     return obj;
 }
 
-/* Domino.Internal.Pipe.newRaw : IO Pipe */
+/* Domino.Internal.Pipe.new : IO Pipe */
 LEAN_EXPORT lean_obj_res domino_pipe_new(void) {
-    if (!atomic_load(&g_attached)) {
-        return io_user_error("domino: not attached to the event loop");
+    int err = ensure_reactor();
+    if (err != 0) {
+        return io_errno(err);
     }
 
-    int error = 0;
-    loop_enter();
-    lean_object * obj = pipe_make(&error);
-    loop_exit();
+    int fd = create_unix_socket(&err);
+    if (fd < 0) {
+        return io_errno(err);
+    }
 
+    lean_object * obj = pipe_make_with_fd(fd, false, &err);
     if (obj == NULL) {
-        return io_uv_error(error);
+        close(fd);
+        return io_errno(err);
     }
     return lean_io_result_mk_ok(obj);
 }
@@ -490,80 +1311,60 @@ LEAN_EXPORT lean_obj_res domino_pipe_new(void) {
  * Connect, send, receive
  * ========================================================================= */
 
-typedef struct {
-    uv_connect_t uv;
-    lean_object * promise;
-    lean_object * socket;
-} connect_req;
-
-static void on_connect(uv_connect_t * uv, int status) {
-    connect_req * req = (connect_req *)uv->data;
-    to_pipe(req->socket)->connecting = false;
-    resolve_with_code(status, req->promise);
-    lean_dec(req->promise);
-    lean_dec(req->socket);
-    free(req);
-}
-
 /* Domino.Internal.Pipe.connect (pipe : @& Pipe) (path : @& String) : IO (IO.Promise (Except IO.Error Unit)) */
 LEAN_EXPORT lean_obj_res domino_pipe_connect(b_lean_obj_arg socket, b_lean_obj_arg path) {
     domino_pipe * p = to_pipe(socket);
 
-    size_t len;
-    int result = check_path(path, &len);
-    if (result < 0) {
-        return io_uv_error(result);
+    struct sockaddr_un sa;
+    socklen_t salen;
+    int err = make_sockaddr(path, &sa, &salen, NULL);
+    if (err != 0) {
+        return io_errno(err);
     }
 
-    connect_req * req = malloc(sizeof(connect_req));
-    if (req == NULL) {
-        return io_uv_error(UV_ENOMEM);
-    }
-    req->uv.data = req;
-    req->promise = mk_mt_promise();
-    lean_inc(socket);
-    req->socket = socket;
-    lean_object * promise = req->promise;
-    lean_inc(promise);
+    lean_object * promise = mk_mt_promise();
+    int sync_err = 0;
+    int promise_err = 0;
+    bool pending = false;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
-        result = UV_EBADF;
+        sync_err = EBADF;
     } else if (p->connecting) {
-        /* Unlike `uv_tcp_connect`, libuv would replace the pending request. */
-        result = UV_EALREADY;
+        sync_err = EALREADY;
+    } else if (p->connected) {
+        promise_err = EISCONN;
     } else {
-        /* Errors from `connect` itself arrive in the callback. */
-        result = uv_pipe_connect2(&req->uv, &p->uv, lean_string_cstr(path), len,
-                                  UV_PIPE_NO_TRUNCATE, on_connect);
-        p->connecting = result == 0;
+        int rc = connect(p->fd, (struct sockaddr *)&sa, salen);
+        if (rc == 0) {
+            p->connected = true;
+            promise_err = 0;
+        } else {
+            int cerr = errno;
+            if (cerr == EINPROGRESS || cerr == EINTR) {
+                lean_inc(promise);
+                p->connecting = true;
+                p->connect_promise = promise;
+                lean_object * unused = NULL;
+                reactor_sync_pipe(p, socket, &unused);
+                pending = true;
+            } else {
+                promise_err = cerr;
+            }
+        }
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
-    if (result < 0) {
-        lean_dec(req->promise);
-        lean_dec(req->socket);
-        free(req);
+    if (sync_err != 0) {
         lean_dec(promise);
-        return io_uv_error(result);
+        return io_errno(sync_err);
+    }
+    if (pending) {
+        wake_reactor();
+    } else {
+        resolve_errno(promise_err, promise);
     }
     return lean_io_result_mk_ok(promise);
-}
-
-typedef struct {
-    uv_write_t uv;
-    lean_object * socket;
-    lean_object * data;
-    lean_object * promise;
-} send_req;
-
-static void on_write(uv_write_t * uv, int status) {
-    send_req * req = (send_req *)uv->data;
-    resolve_with_code(status, req->promise);
-    lean_dec(req->promise);
-    lean_dec(req->data);
-    lean_dec(req->socket);
-    free(req);
 }
 
 /* Domino.Internal.Pipe.send (pipe : @& Pipe) (data : Array ByteArray) : IO (IO.Promise (Except IO.Error Unit)) */
@@ -574,11 +1375,10 @@ LEAN_EXPORT lean_obj_res domino_pipe_send(b_lean_obj_arg socket, lean_obj_arg da
     if (count == 0) {
         lean_dec(data);
         lean_object * promise = mk_mt_promise();
-        resolve_with_code(0, promise);
+        resolve_errno(0, promise);
         return lean_io_result_mk_ok(promise);
     }
 
-    /* libuv takes buffer lengths and the buffer count as `unsigned int`. */
     if (count > UINT_MAX) {
         lean_dec(data);
         return io_invalid_argument("too many buffers to send");
@@ -590,192 +1390,150 @@ LEAN_EXPORT lean_obj_res domino_pipe_send(b_lean_obj_arg socket, lean_obj_arg da
         }
     }
 
-    /* `uv_write` copies the buffer array, so it only has to outlive that call. */
-    uv_buf_t inline_bufs[16];
-    uv_buf_t * bufs = inline_bufs;
-    if (count > sizeof(inline_bufs) / sizeof(inline_bufs[0])) {
-        bufs = malloc(count * sizeof(uv_buf_t));
-        if (bufs == NULL) {
-            lean_dec(data);
-            return io_uv_error(UV_ENOMEM);
-        }
-    }
-    for (size_t i = 0; i < count; i++) {
-        lean_object * bytes = lean_array_get_core(data, i);
-        bufs[i] = uv_buf_init((char *)lean_sarray_cptr(bytes), (unsigned)lean_sarray_size(bytes));
-    }
-
-    send_req * req = malloc(sizeof(send_req));
+    write_req * req = calloc(1, sizeof(write_req));
     if (req == NULL) {
-        if (bufs != inline_bufs) free(bufs);
         lean_dec(data);
-        return io_uv_error(UV_ENOMEM);
+        return io_errno(ENOMEM);
     }
-    /* The loop thread releases the data. */
     lean_mark_mt(data);
-    req->uv.data = req;
-    lean_inc(socket);
-    req->socket = socket;
-    req->data = data;
-    req->promise = mk_mt_promise();
-    lean_object * promise = req->promise;
+    lean_object * promise = mk_mt_promise();
     lean_inc(promise);
+    req->data = data;
+    req->promise = promise;
+    req->count = count;
 
-    int result;
-    loop_enter();
-    result = p->closed ? UV_EBADF
-                       : uv_write(&req->uv, (uv_stream_t *)&p->uv, bufs, (unsigned)count, on_write);
-    loop_exit();
+    int err = 0;
+    pthread_mutex_lock(&g_reactor_mutex);
+    if (p->closed) {
+        err = EBADF;
+    } else if (!p->connected && !p->connecting) {
+        err = ENOTCONN;
+    } else if (p->shutdown_requested) {
+        err = EPIPE;
+    } else {
+        if (p->write_tail != NULL) {
+            p->write_tail->next = req;
+        } else {
+            p->write_head = req;
+        }
+        p->write_tail = req;
+        lean_object * unused = NULL;
+        reactor_sync_pipe(p, socket, &unused);
+    }
+    pthread_mutex_unlock(&g_reactor_mutex);
 
-    if (bufs != inline_bufs) free(bufs);
-
-    if (result < 0) {
+    if (err != 0) {
         lean_dec(req->promise);
         lean_dec(req->data);
-        lean_dec(req->socket);
         free(req);
         lean_dec(promise);
-        return io_uv_error(result);
+        return io_errno(err);
     }
+
+    wake_reactor();
     return lean_io_result_mk_ok(promise);
-}
-
-static void recv_alloc_cb(uv_handle_t * handle, size_t suggested_size, uv_buf_t * buf) {
-    (void)suggested_size;
-    domino_pipe * p = to_pipe((lean_object *)handle->data);
-    buf->base = (char *)lean_sarray_cptr(p->read.payload);
-    buf->len = lean_sarray_capacity(p->read.payload);
-}
-
-static void recv_read_cb(uv_stream_t * stream, ssize_t nread, uv_buf_t const * buf) {
-    (void)buf;
-    if (nread == 0) return;
-
-    uv_read_stop(stream);
-
-    lean_object * socket = (lean_object *)stream->data;
-    domino_pipe * p = to_pipe(socket);
-    pending_op op = op_take(&p->read);
-
-    if (nread >= 0) {
-        lean_object * bytes = fit_read_buffer(op.payload, (size_t)nread);
-        op.payload = NULL;
-        resolve(mk_except_ok(mk_option_some(bytes)), op.promise);
-    } else if (nread == UV_EOF) {
-        resolve(mk_except_ok(mk_option_none()), op.promise);
-    } else {
-        resolve(mk_except_err(lean_decode_uv_error((int)nread, NULL)), op.promise);
-    }
-
-    op_release(op);
-    /* The loop's reference, released last. */
-    lean_dec(socket);
 }
 
 /* Domino.Internal.Pipe.recv? (pipe : @& Pipe) (size : UInt64) : IO (IO.Promise (Except IO.Error (Option ByteArray))) */
 LEAN_EXPORT lean_obj_res domino_pipe_recv(b_lean_obj_arg socket, uint64_t size) {
     domino_pipe * p = to_pipe(socket);
 
-    lean_object * size_error = recv_size_error(size);
-    if (size_error != NULL) {
-        return size_error;
+    lean_object * size_err = recv_size_error(size);
+    if (size_err != NULL) {
+        return size_err;
     }
 
-    lean_object * promise = NULL;
-    pending_op failed = { NULL, NULL };
-    int result;
+    lean_object * promise = mk_mt_promise();
+    int err = 0;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
-        result = UV_EBADF;
-    } else if (op_pending(&p->read)) {
-        result = UV_EALREADY;
+        err = EBADF;
+    } else if (!p->connected && !p->connecting) {
+        err = ENOTCONN;
+    } else if (p->read_promise != NULL) {
+        err = EALREADY;
     } else {
-        promise = mk_mt_promise();
         lean_inc(promise);
-        p->read.promise = promise;
-        p->read.payload = lean_alloc_sarray(1, 0, size);
-
-        result = uv_read_start((uv_stream_t *)&p->uv, recv_alloc_cb, recv_read_cb);
-        if (result < 0) {
-            failed = op_take(&p->read);
-        } else {
-            /* The loop owns the pipe. */
-            lean_inc(socket);
-        }
+        p->read_kind = READ_DATA;
+        p->read_promise = promise;
+        p->read_max_size = (size_t)size;
+        lean_object * unused = NULL;
+        reactor_sync_pipe(p, socket, &unused);
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
-    op_release(failed);
-    if (result < 0) {
-        dec_opt(promise);
-        return io_uv_error(result);
+    if (err != 0) {
+        lean_dec(promise);
+        return io_errno(err);
     }
+
+    wake_reactor();
     return lean_io_result_mk_ok(promise);
-}
-
-static void wait_alloc_cb(uv_handle_t * handle, size_t suggested_size, uv_buf_t * buf) {
-    (void)handle;
-    (void)suggested_size;
-    /* libuv then reports `UV_ENOBUFS` in the read callback, without losing data. */
-    buf->base = NULL;
-    buf->len = 0;
-}
-
-static void wait_read_cb(uv_stream_t * stream, ssize_t nread, uv_buf_t const * buf) {
-    (void)buf;
-    /* libuv's equivalent of `EAGAIN`: not actually readable, so keep waiting. */
-    if (nread == 0) return;
-
-    uv_read_stop(stream);
-
-    lean_object * socket = (lean_object *)stream->data;
-    domino_pipe * p = to_pipe(socket);
-    pending_op op = op_take(&p->read);
-
-    if (nread == UV_EOF) {
-        resolve(mk_except_ok(lean_box(0)), op.promise);
-    } else if (nread < 0 && nread != UV_ENOBUFS) {
-        resolve(mk_except_err(lean_decode_uv_error((int)nread, NULL)), op.promise);
-    } else {
-        resolve(mk_except_ok(lean_box(1)), op.promise);
-    }
-
-    op_release(op);
-    lean_dec(socket);
 }
 
 /* Domino.Internal.Pipe.waitReadable (pipe : @& Pipe) : IO (IO.Promise (Except IO.Error Bool)) */
 LEAN_EXPORT lean_obj_res domino_pipe_wait_readable(b_lean_obj_arg socket) {
     domino_pipe * p = to_pipe(socket);
 
-    lean_object * promise = NULL;
-    pending_op failed = { NULL, NULL };
-    int result;
+    lean_object * promise = mk_mt_promise();
+    int sync_err = 0;
+    int immediate_err = 0;
+    bool immediate = false;
+    bool has_data = false;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
-        result = UV_EBADF;
-    } else if (op_pending(&p->read)) {
-        result = UV_EALREADY;
-    } else {
-        promise = mk_mt_promise();
+        sync_err = EBADF;
+    } else if (!p->connected && !p->connecting) {
+        sync_err = ENOTCONN;
+    } else if (p->read_promise != NULL) {
+        sync_err = EALREADY;
+    } else if (p->connecting) {
         lean_inc(promise);
-        p->read.promise = promise;
+        p->read_kind = READ_WAIT;
+        p->read_promise = promise;
+        lean_object * unused = NULL;
+        reactor_sync_pipe(p, socket, &unused);
+    } else {
+        uint8_t byte;
+        ssize_t n;
+        do {
+            n = recv(p->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
 
-        result = uv_read_start((uv_stream_t *)&p->uv, wait_alloc_cb, wait_read_cb);
-        if (result < 0) {
-            failed = op_take(&p->read);
+        if (n >= 0) {
+            immediate = true;
+            has_data = (n > 0);
         } else {
-            lean_inc(socket);
+            int rerr = errno;
+            if (is_wouldblock(rerr)) {
+                lean_inc(promise);
+                p->read_kind = READ_WAIT;
+                p->read_promise = promise;
+                lean_object * unused = NULL;
+                reactor_sync_pipe(p, socket, &unused);
+            } else {
+                immediate = true;
+                immediate_err = rerr;
+            }
         }
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
-    op_release(failed);
-    if (result < 0) {
-        dec_opt(promise);
-        return io_uv_error(result);
+    if (sync_err != 0) {
+        lean_dec(promise);
+        return io_errno(sync_err);
+    }
+
+    if (immediate) {
+        if (immediate_err != 0) {
+            resolve(mk_except_err(lean_decode_io_error(immediate_err, NULL)), promise);
+        } else {
+            resolve(mk_except_ok(lean_box(has_data ? 1 : 0)), promise);
+        }
+    } else {
+        wake_reactor();
     }
     return lean_io_result_mk_ok(promise);
 }
@@ -784,22 +1542,24 @@ LEAN_EXPORT lean_obj_res domino_pipe_wait_readable(b_lean_obj_arg socket) {
 LEAN_EXPORT lean_obj_res domino_pipe_cancel_recv(b_lean_obj_arg socket) {
     domino_pipe * p = to_pipe(socket);
 
-    pending_op op = { NULL, NULL };
-    bool cancelled = false;
+    lean_object * promise = NULL;
+    lean_object * dec_self = NULL;
 
-    loop_enter();
-    if (op_pending(&p->read)) {
-        uv_read_stop((uv_stream_t *)&p->uv);
-        op = op_take(&p->read);
-        cancelled = true;
+    pthread_mutex_lock(&g_reactor_mutex);
+    if (p->read_promise != NULL) {
+        promise = p->read_promise;
+        p->read_promise = NULL;
+        p->read_kind = READ_NONE;
+        reactor_sync_pipe(p, socket, &dec_self);
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
-    /* Dropping the promise resolves its `result?` to `none`. */
-    op_release(op);
-    if (cancelled) {
-        lean_dec(socket);
+    if (promise != NULL) {
+        wake_reactor();
+        /* Dropping the promise resolves its `result?` to `none`. */
+        lean_dec(promise);
     }
+    dec_opt(dec_self);
     return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -811,101 +1571,74 @@ LEAN_EXPORT lean_obj_res domino_pipe_cancel_recv(b_lean_obj_arg socket) {
 LEAN_EXPORT lean_obj_res domino_pipe_bind(b_lean_obj_arg socket, b_lean_obj_arg path) {
     domino_pipe * p = to_pipe(socket);
 
+    struct sockaddr_un sa;
+    socklen_t salen;
     size_t len;
-    int result = check_path(path, &len);
-    if (result < 0) {
-        return io_uv_error(result);
+    int err = make_sockaddr(path, &sa, &salen, &len);
+    if (err != 0) {
+        return io_errno(err);
     }
 
-    /* libuv records the path and removes the socket file when the handle closes. */
-    loop_enter();
-    /* On a closed handle, libuv would open a new socket. */
-    result = p->closed ? UV_EBADF : uv_pipe_bind2(&p->uv, lean_string_cstr(path), len, UV_PIPE_NO_TRUNCATE);
-    loop_exit();
+    char * path_copy = copy_cstr(lean_string_cstr(path), len);
+    if (path_copy == NULL) {
+        return io_errno(ENOMEM);
+    }
 
-    if (result < 0) {
-        return io_uv_error(result);
+    pthread_mutex_lock(&g_reactor_mutex);
+    if (p->closed) {
+        err = EBADF;
+    } else if (p->bound_path != NULL) {
+        err = EINVAL;
+    } else if (bind(p->fd, (struct sockaddr *)&sa, salen) < 0) {
+        err = errno;
+    } else {
+        p->bound_path = path_copy;
+        path_copy = NULL;
+    }
+    pthread_mutex_unlock(&g_reactor_mutex);
+
+    free(path_copy);
+    if (err != 0) {
+        return io_errno(err);
     }
     return lean_io_result_mk_ok(lean_box(0));
-}
-
-static void on_connection(uv_stream_t * stream, int status) {
-    lean_object * socket = (lean_object *)stream->data;
-    domino_pipe * p = to_pipe(socket);
-
-    /* libuv reports a connection once and keeps it queued until `uv_accept` takes it. */
-    if (status >= 0 && p->accept.payload == NULL) {
-        p->pending_connections++;
-    }
-
-    if (!op_pending(&p->accept)) {
-        return;
-    }
-
-    pending_op op = op_take(&p->accept);
-    int result = status;
-
-    if (status >= 0 && op.payload != NULL) {
-        result = uv_accept((uv_stream_t *)&p->uv, (uv_stream_t *)&to_pipe(op.payload)->uv);
-    }
-
-    if (result < 0) {
-        resolve_with_code(result, op.promise);
-    } else {
-        lean_object * client = op.payload != NULL ? op.payload : lean_box(0);
-        op.payload = NULL;
-        resolve(mk_except_ok(client), op.promise);
-    }
-
-    op_release(op);
-    lean_dec(socket);
 }
 
 /* Domino.Internal.Pipe.listen (pipe : @& Pipe) (backlog : UInt32) : IO Unit */
 LEAN_EXPORT lean_obj_res domino_pipe_listen(b_lean_obj_arg socket, uint32_t backlog) {
     domino_pipe * p = to_pipe(socket);
-    int result;
+    int err = 0;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
-        result = UV_EBADF;
+        err = EBADF;
+    } else if (listen(p->fd, backlog > INT_MAX ? INT_MAX : (int)backlog) < 0) {
+        err = errno;
     } else {
-        result = uv_listen((uv_stream_t *)&p->uv, backlog > INT_MAX ? INT_MAX : (int)backlog, on_connection);
-        if (result == 0) {
-            p->listening = true;
-        }
+        p->listening = true;
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
-    if (result < 0) {
-        return io_uv_error(result);
+    if (err != 0) {
+        return io_errno(err);
     }
     return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* An accept on a socket that is not listening would wait for a connection that never arrives. */
-static lean_obj_res not_listening_error(void) {
-    return io_invalid_argument("socket is not listening");
-}
-
-static lean_obj_res parallel_accept_error(void) {
-    return io_other_error(-UV_EALREADY, "parallel accept is not allowed");
-}
-
 enum accept_check { ACCEPT_OK, ACCEPT_CLOSED, ACCEPT_PENDING, ACCEPT_NOT_LISTENING };
 
-static enum accept_check check_accept(domino_pipe * p) {
+static enum accept_check check_accept(domino_pipe const * p) {
     if (p->closed) return ACCEPT_CLOSED;
-    if (op_pending(&p->accept)) return ACCEPT_PENDING;
+    if (p->accept_promise != NULL) return ACCEPT_PENDING;
     if (!p->listening) return ACCEPT_NOT_LISTENING;
     return ACCEPT_OK;
 }
 
 static lean_obj_res accept_check_error(enum accept_check check) {
     switch (check) {
-    case ACCEPT_CLOSED: return io_uv_error(UV_EBADF);
-    case ACCEPT_PENDING: return parallel_accept_error();
-    case ACCEPT_NOT_LISTENING: return not_listening_error();
+    case ACCEPT_CLOSED: return io_errno(EBADF);
+    case ACCEPT_PENDING: return io_other_error(EALREADY, "parallel accept is not allowed");
+    case ACCEPT_NOT_LISTENING: return io_invalid_argument("socket is not listening");
     default: return NULL;
     }
 }
@@ -914,50 +1647,46 @@ static lean_obj_res accept_check_error(enum accept_check check) {
 LEAN_EXPORT lean_obj_res domino_pipe_accept(b_lean_obj_arg socket) {
     domino_pipe * p = to_pipe(socket);
 
-    lean_object * client = NULL;
-    lean_object * promise = NULL;
+    lean_object * promise = mk_mt_promise();
     enum accept_check check;
-    int result = 0;
+    int cfd = -1;
+    int err = 0;
+    bool pending = false;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     check = check_accept(p);
     if (check == ACCEPT_OK) {
-        client = pipe_make(&result);
-        if (client != NULL) {
-            promise = mk_mt_promise();
-            result = uv_accept((uv_stream_t *)&p->uv, (uv_stream_t *)&to_pipe(client)->uv);
-
-            /* `uv_accept` takes the queued connection unless there is none, even when it fails. */
-            if (result != UV_EAGAIN && p->pending_connections > 0) {
-                p->pending_connections--;
-            }
-
-            if (result == UV_EAGAIN) {
-                /* The loop owns the pipe until the listen callback. */
-                lean_inc(socket);
-                lean_inc(promise);
-                p->accept.promise = promise;
-                p->accept.payload = client;
-                client = NULL;
-            }
+        cfd = accept_unix_socket(p->fd, &err);
+        if (cfd < 0 && is_wouldblock(err)) {
+            lean_inc(promise);
+            p->accept_kind = ACCEPT_CONN;
+            p->accept_promise = promise;
+            lean_object * unused = NULL;
+            reactor_sync_pipe(p, socket, &unused);
+            pending = true;
         }
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
     if (check != ACCEPT_OK) {
+        lean_dec(promise);
         return accept_check_error(check);
     }
-    if (promise == NULL) {
-        return io_uv_error(result);
-    }
 
-    if (result < 0 && result != UV_EAGAIN) {
-        resolve_with_code(result, promise);
-    } else if (result >= 0) {
-        resolve(mk_except_ok(client), promise);
-        client = NULL;
+    if (pending) {
+        wake_reactor();
+    } else if (cfd >= 0) {
+        int mk_err = 0;
+        lean_object * client = pipe_make_with_fd(cfd, true, &mk_err);
+        if (client != NULL) {
+            resolve(mk_except_ok(client), promise);
+        } else {
+            close(cfd);
+            resolve(mk_except_err(lean_decode_io_error(mk_err, NULL)), promise);
+        }
+    } else {
+        resolve(mk_except_err(lean_decode_io_error(err, NULL)), promise);
     }
-    dec_opt(client);
     return lean_io_result_mk_ok(promise);
 }
 
@@ -965,70 +1694,75 @@ LEAN_EXPORT lean_obj_res domino_pipe_accept(b_lean_obj_arg socket) {
 LEAN_EXPORT lean_obj_res domino_pipe_try_accept(b_lean_obj_arg socket) {
     domino_pipe * p = to_pipe(socket);
 
-    lean_object * client = NULL;
     enum accept_check check;
-    int result = 0;
+    int cfd = -1;
+    int err = 0;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     check = check_accept(p);
     if (check == ACCEPT_OK) {
-        client = pipe_make(&result);
-        if (client != NULL) {
-            result = uv_accept((uv_stream_t *)&p->uv, (uv_stream_t *)&to_pipe(client)->uv);
-            if (result != UV_EAGAIN && p->pending_connections > 0) {
-                p->pending_connections--;
-            }
-        }
+        cfd = accept_unix_socket(p->fd, &err);
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
     if (check != ACCEPT_OK) {
         return accept_check_error(check);
     }
-    if (client == NULL) {
-        return io_uv_error(result);
-    }
-
-    if (result >= 0) {
+    if (cfd >= 0) {
+        int mk_err = 0;
+        lean_object * client = pipe_make_with_fd(cfd, true, &mk_err);
+        if (client == NULL) {
+            close(cfd);
+            return io_errno(mk_err);
+        }
         return lean_io_result_mk_ok(mk_except_ok(mk_option_some(client)));
     }
-    lean_dec(client);
-    if (result == UV_EAGAIN) {
+    if (is_wouldblock(err)) {
         return lean_io_result_mk_ok(mk_except_ok(mk_option_none()));
     }
-    return io_uv_error(result);
+    return io_errno(err);
 }
 
 /* Domino.Internal.Pipe.waitAcceptable (pipe : @& Pipe) : IO (IO.Promise (Except IO.Error Unit)) */
 LEAN_EXPORT lean_obj_res domino_pipe_wait_acceptable(b_lean_obj_arg socket) {
     domino_pipe * p = to_pipe(socket);
 
-    lean_object * promise = NULL;
+    lean_object * promise = mk_mt_promise();
     enum accept_check check;
     bool ready = false;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     check = check_accept(p);
     if (check == ACCEPT_OK) {
-        promise = mk_mt_promise();
-        ready = p->pending_connections > 0;
-        if (!ready) {
-            lean_inc(socket);
+        struct pollfd pfd = { .fd = p->fd, .events = POLLIN, .revents = 0 };
+        int pr;
+        do {
+            pr = poll(&pfd, 1, 0);
+        } while (pr < 0 && errno == EINTR);
+
+        if (pr > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
+            ready = true;
+        } else {
             lean_inc(promise);
-            p->accept.promise = promise;
-            p->accept.payload = NULL;
+            p->accept_kind = ACCEPT_WAIT;
+            p->accept_promise = promise;
+            lean_object * unused = NULL;
+            reactor_sync_pipe(p, socket, &unused);
         }
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
     if (check != ACCEPT_OK) {
+        lean_dec(promise);
         if (check == ACCEPT_PENDING) {
-            return io_uv_error(UV_EALREADY);
+            return io_errno(EALREADY);
         }
         return accept_check_error(check);
     }
     if (ready) {
-        resolve(mk_except_ok(lean_box(0)), promise);
+        resolve_errno(0, promise);
+    } else {
+        wake_reactor();
     }
     return lean_io_result_mk_ok(promise);
 }
@@ -1037,20 +1771,23 @@ LEAN_EXPORT lean_obj_res domino_pipe_wait_acceptable(b_lean_obj_arg socket) {
 LEAN_EXPORT lean_obj_res domino_pipe_cancel_accept(b_lean_obj_arg socket) {
     domino_pipe * p = to_pipe(socket);
 
-    pending_op op = { NULL, NULL };
-    bool cancelled = false;
+    lean_object * promise = NULL;
+    lean_object * dec_self = NULL;
 
-    loop_enter();
-    if (op_pending(&p->accept)) {
-        op = op_take(&p->accept);
-        cancelled = true;
+    pthread_mutex_lock(&g_reactor_mutex);
+    if (p->accept_promise != NULL) {
+        promise = p->accept_promise;
+        p->accept_promise = NULL;
+        p->accept_kind = ACCEPT_NONE;
+        reactor_sync_pipe(p, socket, &dec_self);
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
-    op_release(op);
-    if (cancelled) {
-        lean_dec(socket);
+    if (promise != NULL) {
+        wake_reactor();
+        lean_dec(promise);
     }
+    dec_opt(dec_self);
     return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -1058,117 +1795,157 @@ LEAN_EXPORT lean_obj_res domino_pipe_cancel_accept(b_lean_obj_arg socket) {
  * Shutdown and close
  * ========================================================================= */
 
-static void on_shutdown(uv_shutdown_t * req, int status) {
-    lean_object * socket = (lean_object *)req->data;
-    domino_pipe * p = to_pipe(socket);
-
-    lean_object * promise = p->promise_shutdown;
-    p->promise_shutdown = NULL;
-
-    resolve_with_code(status, promise);
-    lean_dec(promise);
-    free(req);
-    lean_dec(socket);
-}
-
 /* Domino.Internal.Pipe.shutdown (pipe : @& Pipe) : IO (IO.Promise (Except IO.Error Unit)) */
 LEAN_EXPORT lean_obj_res domino_pipe_shutdown(b_lean_obj_arg socket) {
     domino_pipe * p = to_pipe(socket);
 
-    uv_shutdown_t * req = malloc(sizeof(uv_shutdown_t));
-    if (req == NULL) {
-        return io_uv_error(UV_ENOMEM);
-    }
-    req->data = socket;
-
-    lean_object * promise = NULL;
-    lean_object * failed = NULL;
+    lean_object * promise = mk_mt_promise();
+    int sync_err = 0;
     bool already = false;
-    int result = 0;
+    bool pending = false;
+    int shut_err = 0;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
-        result = UV_EBADF;
+        sync_err = EBADF;
+    } else if (!p->connected && !p->connecting) {
+        sync_err = ENOTCONN;
     } else if (p->shutdown_requested) {
-        /* `uv_shutdown` would fail with `ENOTCONN` whether or not the first one is still pending. */
         already = true;
-    } else {
-        promise = mk_mt_promise();
+    } else if (p->connecting || p->write_head != NULL) {
+        p->shutdown_requested = true;
         lean_inc(promise);
-        p->promise_shutdown = promise;
-
-        result = uv_shutdown(req, (uv_stream_t *)&p->uv, on_shutdown);
-        if (result < 0) {
-            failed = p->promise_shutdown;
-            p->promise_shutdown = NULL;
+        p->shutdown_promise = promise;
+        lean_object * unused = NULL;
+        reactor_sync_pipe(p, socket, &unused);
+        pending = true;
+    } else {
+        if (shutdown(p->fd, SHUT_WR) < 0) {
+            shut_err = errno;
         } else {
             p->shutdown_requested = true;
-            lean_inc(socket);
         }
     }
-    loop_exit();
+    pthread_mutex_unlock(&g_reactor_mutex);
 
     if (already) {
-        free(req);
-        return io_other_error(-UV_EALREADY, "shutdown already requested");
+        lean_dec(promise);
+        return io_other_error(EALREADY, "shutdown already requested");
     }
-    if (result < 0) {
-        free(req);
-        dec_opt(failed);
-        dec_opt(promise);
-        return io_uv_error(result);
+    if (sync_err != 0) {
+        lean_dec(promise);
+        return io_errno(sync_err);
+    }
+    if (pending) {
+        wake_reactor();
+    } else {
+        resolve_errno(shut_err, promise);
     }
     return lean_io_result_mk_ok(promise);
-}
-
-static void on_close(uv_handle_t * handle) {
-    lean_dec((lean_object *)handle->data);
 }
 
 /* Domino.Internal.Pipe.close (pipe : @& Pipe) : IO Unit */
 LEAN_EXPORT lean_obj_res domino_pipe_close(b_lean_obj_arg socket) {
     domino_pipe * p = to_pipe(socket);
 
-    pending_op read = { NULL, NULL };
-    pending_op accept = { NULL, NULL };
-    bool read_cancelled = false;
-    bool accept_cancelled = false;
+    lean_object * connect_p = NULL;
+    lean_object * read_p = NULL;
+    lean_object * accept_p = NULL;
+    lean_object * shutdown_p = NULL;
+    lean_object * dec_self = NULL;
+    write_req * writes = NULL;
+    int fd = -1;
+    char * bound_path = NULL;
 
-    loop_enter();
+    pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
-        loop_exit();
+        while (!p->closed_done) {
+            pthread_cond_wait(&g_poll_done_cond, &g_reactor_mutex);
+        }
+        pthread_mutex_unlock(&g_reactor_mutex);
         return lean_io_result_mk_ok(lean_box(0));
     }
     p->closed = true;
 
-    if (op_pending(&p->read)) {
-        read = op_take(&p->read);
-        read_cancelled = true;
+    if (p->connecting) {
+        p->connecting = false;
+        connect_p = p->connect_promise;
+        p->connect_promise = NULL;
     }
-    if (op_pending(&p->accept)) {
-        accept = op_take(&p->accept);
-        accept_cancelled = true;
+    if (p->read_promise != NULL) {
+        read_p = p->read_promise;
+        p->read_promise = NULL;
+        p->read_kind = READ_NONE;
+    }
+    if (p->accept_promise != NULL) {
+        accept_p = p->accept_promise;
+        p->accept_promise = NULL;
+        p->accept_kind = ACCEPT_NONE;
+    }
+    writes = p->write_head;
+    p->write_head = NULL;
+    p->write_tail = NULL;
+    if (p->shutdown_promise != NULL) {
+        shutdown_p = p->shutdown_promise;
+        p->shutdown_promise = NULL;
     }
 
-    /* libuv removes the socket file `bind` created, and reads `data` as the
-     * Lean object until the close callback, which then releases it. Pending
-     * writes, connects and shutdowns complete with `UV_ECANCELED` before that. */
-    lean_inc(socket);
-    uv_close((uv_handle_t *)&p->uv, on_close);
-    loop_exit();
+    reactor_sync_pipe(p, socket, &dec_self);
 
-    if (read_cancelled) {
-        resolve_with_code(UV_ECANCELED, read.promise);
+    fd = p->fd;
+    p->fd = -1;
+    bound_path = p->bound_path;
+    p->bound_path = NULL;
+
+    /* Never close an fd while the reactor is blocked inside poll(2) watching it.
+     * Waking the self-pipe immediately ends poll(2) and clears `p->polled`. */
+    if (!t_on_reactor_thread && g_in_poll && p->polled) {
+        wake_reactor();
+        while (g_in_poll && p->polled) {
+            pthread_cond_wait(&g_poll_done_cond, &g_reactor_mutex);
+        }
     }
-    if (accept_cancelled) {
-        resolve_with_code(UV_ECANCELED, accept.promise);
+    pthread_mutex_unlock(&g_reactor_mutex);
+
+    /* Unlink before closing so another listener cannot bind the path before unlink. */
+    if (bound_path != NULL) {
+        unlink(bound_path);
+        free(bound_path);
     }
-    op_release(read);
-    op_release(accept);
-    /* Each is the loop's reference for a pending read or accept, which no
-     * callback releases once the handle is closed. */
-    if (read_cancelled) lean_dec(socket);
-    if (accept_cancelled) lean_dec(socket);
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    pthread_mutex_lock(&g_reactor_mutex);
+    p->closed_done = true;
+    pthread_cond_broadcast(&g_poll_done_cond);
+    pthread_mutex_unlock(&g_reactor_mutex);
+
+    if (connect_p != NULL) {
+        resolve_errno(ECANCELED, connect_p);
+        lean_dec(connect_p);
+    }
+    if (read_p != NULL) {
+        resolve_errno(ECANCELED, read_p);
+        lean_dec(read_p);
+    }
+    if (accept_p != NULL) {
+        resolve_errno(ECANCELED, accept_p);
+        lean_dec(accept_p);
+    }
+    while (writes != NULL) {
+        write_req * w = writes;
+        writes = w->next;
+        resolve_errno(ECANCELED, w->promise);
+        lean_dec(w->promise);
+        lean_dec(w->data);
+        free(w);
+    }
+    if (shutdown_p != NULL) {
+        resolve_errno(ECANCELED, shutdown_p);
+        lean_dec(shutdown_p);
+    }
+    dec_opt(dec_self);
     return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -1176,35 +1953,44 @@ LEAN_EXPORT lean_obj_res domino_pipe_close(b_lean_obj_arg socket) {
  * Names
  * ========================================================================= */
 
-typedef int (*pipe_name_fn)(uv_pipe_t const *, char *, size_t *);
+typedef int (*sockname_fn)(int, struct sockaddr *, socklen_t *);
 
-static lean_obj_res pipe_name(b_lean_obj_arg socket, pipe_name_fn fn) {
+static lean_obj_res pipe_name(b_lean_obj_arg socket, sockname_fn fn) {
     domino_pipe * p = to_pipe(socket);
 
-    char buf[256];
-    size_t size = sizeof(buf);
-    int result;
+    union {
+        struct sockaddr sa;
+        struct sockaddr_un un;
+        struct sockaddr_storage storage;
+        char bytes[DOMINO_SOCKADDR_BUF_SIZE];
+    } addr;
+    memset(&addr, 0, sizeof(addr));
+    socklen_t cap = (socklen_t)sizeof(addr);
+    socklen_t len = cap;
+    int err = 0;
 
-    loop_enter();
-    result = p->closed ? UV_EBADF : fn(&p->uv, buf, &size);
-    loop_exit();
+    pthread_mutex_lock(&g_reactor_mutex);
+    if (p->closed) {
+        err = EBADF;
+    } else if (fn(p->fd, &addr.sa, &len) < 0) {
+        err = errno;
+    } else if (len > cap) {
+        err = ENAMETOOLONG;
+    }
+    pthread_mutex_unlock(&g_reactor_mutex);
 
-    if (result < 0) {
-        return io_uv_error(result);
+    if (err != 0) {
+        return io_errno(err);
     }
-    /* An unnamed socket, or one in the Linux abstract namespace, which domino does not support. */
-    if (size == 0 || buf[0] == '\0') {
-        return lean_io_result_mk_ok(mk_option_none());
-    }
-    return lean_io_result_mk_ok(mk_option_some(lean_mk_string_from_bytes(buf, size)));
+    return lean_io_result_mk_ok(extract_unix_path(addr.bytes, len));
 }
 
 /* Domino.Internal.Pipe.getPeerName (pipe : @& Pipe) : IO (Option String) */
 LEAN_EXPORT lean_obj_res domino_pipe_getpeername(b_lean_obj_arg socket) {
-    return pipe_name(socket, uv_pipe_getpeername);
+    return pipe_name(socket, getpeername);
 }
 
 /* Domino.Internal.Pipe.getSockName (pipe : @& Pipe) : IO (Option String) */
 LEAN_EXPORT lean_obj_res domino_pipe_getsockname(b_lean_obj_arg socket) {
-    return pipe_name(socket, uv_pipe_getsockname);
+    return pipe_name(socket, getsockname);
 }

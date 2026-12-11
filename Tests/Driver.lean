@@ -11,9 +11,9 @@ private def run (dir : System.FilePath) (cmd : String) (args : Array String) : I
 
 /--
 Run the test suite twice: as the compiled `domino-tests`, which links the shim statically, and
-under the interpreter with the library's shared facet, which binds the shim to `libleanshared`.
-Then run each isolated case in a fresh process. `args` select cases of the suite by name, and skip
-the isolated cases. Stop at the first failing run and return its exit code.
+under the interpreter with the library's shared facet. Then run each isolated case in a fresh
+process. `args` select cases of the suite by name, and skip the isolated cases. Stop at the first
+failing run and return its exit code.
 -/
 def main (args : List String) : IO UInt32 := do
   -- Lake puts the test binaries in the package's `.lake/build/bin`.

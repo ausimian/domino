@@ -65,6 +65,7 @@ private def echoCase (dir : System.FilePath) : Async Unit := do
   background (echo accepted)
   client.send "hello".toUTF8
   check ((← readExactly client 5) == "hello".toUTF8) "echo differed"
+  client.sendAll #[]
   client.sendAll #["multi".toUTF8, ByteArray.empty, "-part".toUTF8]
   check ((← readExactly client 10) == "multi-part".toUTF8) "sendAll echo differed"
   client.shutdown
@@ -84,6 +85,12 @@ private def eofCase (dir : System.FilePath) : Async Unit := do
   accepted.close
   expectEOF client
   client.close
+  -- Writing to a closed peer must fail with EPIPE rather than terminating via SIGPIPE.
+  let (client2, accepted2) ← pair server path
+  accepted2.close
+  expectEOF client2
+  expectFailure "sending to a closed peer" (client2.send "after close".toUTF8)
+  client2.close
   server.close
 
 private def largeCase (dir : System.FilePath) : Async Unit := do
@@ -137,6 +144,9 @@ private def selectorCase (dir : System.FilePath) : Async Unit := do
   check (first == some "mes".toUTF8) "recvSelector result differed"
   check ((← readExactly accepted 5) == "sage!".toUTF8) "recvSelector dropped its remainder"
   expectFailure "a zero-sized recv" (accepted.recv? 0)
+  client.shutdown
+  let eofRes ← Selectable.one #[.case (accepted.recvSelector 16) pure]
+  check eofRes.isNone "expected recvSelector to report EOF"
   accepted.close
   client.close
   server.close
@@ -203,10 +213,23 @@ private def connectErrorsCase (dir : System.FilePath) : Async Unit := do
   let client ← Client.mk
   expectFailure "connecting to a path with a NUL" (client.connect (dir / "a\x00b"))
   client.close
+  -- Unconnected client I/O and shutdown fail with ENOTCONN rather than hanging or poisoning state.
+  let server ← listening path
+  let fresh ← Client.mk
+  expectFailure "send on an unconnected client" (fresh.send "nope".toUTF8)
+  expectFailure "recv on an unconnected client" (fresh.recv? 16)
+  expectFailure "shutdown on an unconnected client" fresh.shutdown
+  let (_, accepted) ← Async.concurrently (fresh.connect path) server.accept
+  fresh.send "ok".toUTF8
+  check ((← readExactly accepted 2) == "ok".toUTF8) "send after failed shutdown differed"
+  fresh.shutdown
+  expectEOF accepted
+  accepted.close
+  fresh.close
+  server.close
 
 private def longPathCase (dir : System.FilePath) : Async Unit := do
-  -- Longer than any platform's limit: 108 bytes on Linux, and 253 on macOS, where libuv sizes the
-  -- address by `SOCK_MAXADDRLEN` rather than `sun_path`.
+  -- Longer than `sizeof(sun_path) - 1` on any platform (107 bytes on Linux, 103 on macOS).
   let path := dir / String.ofList (List.replicate 300 'x')
   let server ← Server.mk
   expectFailure "binding an over-long path" (server.bind path)
@@ -358,22 +381,34 @@ private def firstUseAfterAwaitCase (dir : System.FilePath) : IO Unit := do
 
 /--
 The first domino operation in the process runs in a `(sync := true)` continuation on the event
-loop thread. It cannot attach there, so it fails after a timeout rather than panicking or hanging;
-then the attachment completes, and later operations work.
+loop thread. Because domino uses its own poll(2) reactor thread rather than attaching to Lean's
+libuv loop, creating and using sockets there succeeds immediately.
 -/
 private def firstUseInSyncCase (dir : System.FilePath) : IO Unit := do
+  let path := dir / "sync"
   let timer ← Std.Internal.UV.Timer.mk 5 false
   let fired ← timer.next
-  let outcome ← IO.Promise.new (α := Except IO.Error Server)
+  let outcome ← IO.Promise.new
+    (α := Except IO.Error (Server × Client × IO.Promise (Except IO.Error Unit)))
   discard <| BaseIO.mapTask (t := fired.result?) (sync := true) fun _ => do
-    outcome.resolve (← Server.mk.toBaseIO)
-  match ← IO.wait outcome.result? with
-  | some (.error e) =>
-    unless (toString e).contains "timed out attaching" do
-      throw <| IO.userError s!"unexpected error: {e}"
-  | some (.ok _) => throw <| IO.userError "attached on the loop thread"
-  | none => throw <| IO.userError "the continuation never ran"
-  roundTrip dir |>.block
+    let res ← (do
+      let server ← listening path
+      let client ← Client.mk
+      let conn ← client.native.connect path.toString
+      return (server, client, conn)).toBaseIO
+    outcome.resolve res
+  let (server, client, conn) ← match ← IO.wait outcome.result? with
+    | some (.ok v) => pure v
+    | some (.error e) => throw <| IO.userError s!"firstUseInSync failed: {e}"
+    | none => throw <| IO.userError "the continuation never ran"
+  timer.stop
+  (do
+    let (_, accepted) ← Async.concurrently (Async.ofPromise (pure conn)) server.accept
+    client.send "ping".toUTF8
+    check ((← readExactly accepted 4) == "ping".toUTF8) "sync round trip differed"
+    accepted.close
+    client.close
+    server.close).block
 
 /--
 Cases that must make the first domino operation in their process. They run only when named, and
@@ -389,9 +424,6 @@ public def main (args : List String) : IO UInt32 := do
   if let [name] := args then
     if let some (_, run) := isolatedCases.find? (·.1 == name) then
       IO.println name
-      if ← Domino.Internal.Attach.attached then
-        IO.eprintln "  FAILED: already attached; an isolated case must run in a fresh process"
-        return 1
       match ← (withShortTempDir run).toBaseIO with
       | .ok () => IO.println "1/1 passed"; return 0
       | .error e => IO.eprintln s!"  FAILED: {e}"; return 1
