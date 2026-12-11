@@ -1,8 +1,8 @@
 # domino
 
 Asynchronous Unix domain stream sockets for Lean 4, with the same interface as
-`Std.Async.TCP.Socket`. domino runs on the Lean runtime's own libuv event loop:
-it adds no event loop or thread of its own.
+`Std.Async.TCP.Socket`. domino drives non-blocking `AF_UNIX` `SOCK_STREAM`
+sockets on a lazily-started private POSIX `poll(2)` reactor thread.
 
 It needs Lean `v4.37.0-rc2` and runs on macOS and Linux. Windows is not supported.
 
@@ -62,52 +62,28 @@ socket, such as the client end of most connections.
 - `bind` creates the socket file and fails with `EADDRINUSE` if the path
   already exists. It never removes an existing file.
 - `close`, or the finalizer of a socket that was never closed, removes the
-  path that `bind` created, as libuv and Node do. If another process has
-  meanwhile removed that file and bound a socket of its own there, that file
-  is removed instead.
-- Paths are not truncated. A path longer than the platform allows fails with
-  `EINVAL`: the limit is 108 bytes on Linux, and 253 bytes on macOS.
+  path that `bind` created. If another process has meanwhile removed that file
+  and bound a socket of its own there, that file is removed instead.
+- Paths are not truncated. A path exceeding `sizeof(sun_path) - 1` fails with
+  `EINVAL`: the limit is 107 bytes on Linux, and 103 bytes on macOS.
 - Paths may not contain a NUL byte. The Linux abstract namespace is not
   supported.
 
-## How it uses the runtime's event loop
+## Architecture
 
-The Lean runtime runs libuv's default loop on a thread of its own. Every libuv
-call is serialised with a mutex that is internal to the runtime, so a library
-outside the runtime cannot take it. domino takes the loop thread instead:
+On first socket creation, domino lazily starts a single detached daemon thread
+that runs POSIX `poll(2)` over active non-blocking `AF_UNIX` `SOCK_STREAM`
+sockets plus a non-blocking self-pipe wake-up channel. See `native/domino_shim.c`.
 
-1. **Attach.** The first `mk` starts a runtime timer and attaches a
-   `(sync := true)` continuation to it. The continuation runs inline in the
-   timer callback, on the loop thread, and creates a `uv_async_t` that belongs
-   to domino. A generation check spots the case where the timer fired before
-   the continuation was attached, and the attach is then retried. See
-   `Domino/Internal/Attach.lean`.
-2. **Lock.** To call libuv, a thread queues a request and wakes domino's
-   handle. Its callback runs on the loop thread, which holds the runtime's
-   mutex. The callback grants the request and waits until the thread is
-   done. That is the same exclusion the runtime's own lock gives. On the loop
-   thread itself, the lock is a no-op.
-
-The socket operations themselves are a port of the runtime's `tcp.cpp` to
-`uv_pipe_t`. See `native/domino_shim.c`.
-
-The shim must use the runtime's copy of libuv. Executables link it statically
-with the runtime and `libuv.a`. The library's shared facet, which `lean` loads
-for `#eval` and the interpreter, binds it to `libleanshared`. domino vendors
-the libuv 1.53.0 headers in `native/uv`, because the toolchain ships none, and
-checks the runtime's libuv version when it attaches.
-
-### Limitation
-
-The first domino operation in a process must not run on the loop thread, that
-is, inside an explicit `(sync := true)` continuation of a runtime I/O
-operation. Attaching waits for a timer callback, which that thread cannot run
-while it waits. Such a call fails after five seconds with an error saying so.
-The attach then completes, and later operations work.
-
-Ordinary `Async` code is not affected. Its continuations run in the task pool,
-so a first operation after `await`, `sleep` or Std TCP I/O attaches normally.
-Once domino is attached, every operation may run anywhere.
+- Operations queue work onto the reactor and resolve Lean `IO.Promise` values
+  directly when I/O completes.
+- Because domino does not attach to or park Lean's internal libuv loop, socket
+  creation and operations work from any thread, including `(sync := true)`
+  continuations running on Lean's event-loop thread.
+- Finalizers enqueue cleanup onto an intrusive list and wake the reactor
+  without blocking or allocating.
+- `SIGPIPE` is suppressed per socket (`SO_NOSIGPIPE` on macOS, `MSG_NOSIGNAL`
+  on Linux), so writes to a closed peer fail with `EPIPE`.
 
 ## Development
 
@@ -125,5 +101,4 @@ peer written in Python, and is skipped if `python3` is not on the `PATH`.
 
 ## License
 
-Apache 2.0. The vendored libuv headers are under the MIT license; see
-`native/uv/LICENSE`.
+Apache 2.0.

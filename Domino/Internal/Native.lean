@@ -1,13 +1,12 @@
 module
 
 public import Init.System.Promise
-public import Domino.Internal.Attach
 
 public section
 
 /-!
-Bindings to domino's native code: a libuv pipe handle on a Unix domain stream socket. They mirror
-`Std.Internal.UV.TCP`, with socket addresses given as paths.
+Bindings to domino's native code: a POSIX Unix domain stream socket driven by domino's reactor
+thread. They mirror `Std.Internal.UV.TCP`, with socket addresses given as paths.
 -/
 
 namespace Domino.Internal
@@ -23,15 +22,11 @@ instance : Nonempty Pipe := by exact PipeImpl.property
 
 namespace Pipe
 
-@[extern "domino_pipe_new"]
-private opaque newRaw : IO Pipe
-
 /--
 Creates a new Unix domain stream socket.
 -/
-def new : IO Pipe := do
-  Attach.ensureAttached
-  newRaw
+@[extern "domino_pipe_new"]
+opaque new : IO Pipe
 
 /--
 Connects a socket to the socket file at `path`. A path that does not fit in a `sockaddr_un` fails
