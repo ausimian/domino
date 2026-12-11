@@ -32,6 +32,7 @@ def main : IO Unit := Async.block do
   peer.close
   client.close
   server.close  -- also removes /tmp/example.sock
+  Domino.shutdown
 ```
 
 `Domino.Socket.Server` and `Domino.Socket.Client` mirror
@@ -69,9 +70,25 @@ socket, such as the client end of most connections.
 - Paths may not contain a NUL byte. The Linux abstract namespace is not
   supported.
 
+### Reactor shutdown
+
+`Domino.shutdown : IO Unit` is an opt-in teardown function for programs that
+need guaranteed reactor cleanup before `main` returns (so no queued promise
+resolution on the reactor thread can race with Lean's task-manager teardown):
+
+- Stops accepting new sockets and new operations (including `bind` and `listen`).
+- Cancels pending reactor-owned operations with `ECANCELED` and drains queued
+  reactor completions. (Concurrent `close` calls resolve their own detached
+  operations on the closing thread, so await them before exiting `main`;
+  `(sync := true)` continuations on internal pipe promises must not block
+  waiting on other domino operations.)
+- Joins the reactor thread before returning.
+- Idempotent (safe to call even if no sockets were created, or more than once).
+  Existing sockets can still be closed after `Domino.shutdown`.
+
 ## Architecture
 
-On first socket creation, domino lazily starts a single detached daemon thread
+On first socket creation, domino lazily starts a single background thread
 that runs POSIX `poll(2)` over active non-blocking `AF_UNIX` `SOCK_STREAM`
 sockets plus a non-blocking self-pipe wake-up channel. See `native/domino_shim.c`.
 
@@ -95,9 +112,10 @@ lake test -- echo names     # selected cases only
 
 `lake test` runs the suite in `Tests/Main.lean` twice. The first run is a
 compiled executable. The second runs under the interpreter, with the library's
-shared facet loaded as `lean` loads it for dependents. Then two cases about the
-first domino operation run, each in a process of its own. One case talks to a
-peer written in Python, and is skipped if `python3` is not on the `PATH`.
+shared facet loaded as `lean` loads it for dependents. Then isolated cases
+about startup and reactor shutdown run, each in a process of its own. One case
+talks to a peer written in Python, and is skipped if `python3` is not on the
+`PATH`.
 
 ## License
 

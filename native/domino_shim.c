@@ -2,9 +2,10 @@
  * Unix domain stream sockets for Lean, driven by a private POSIX poll(2) reactor thread.
  *
  * All socket operations use non-blocking AF_UNIX SOCK_STREAM file descriptors.
- * A single lazily-started detached daemon thread runs poll(2) over active
- * sockets plus a self-pipe wake-up channel, resolving Lean IO.Promise values
- * directly when I/O completes.
+ * A single lazily-started thread runs poll(2) over active sockets plus a
+ * self-pipe wake-up channel, resolving Lean IO.Promise values directly when
+ * I/O completes. Callers may invoke `domino_shutdown` before program exit to
+ * cancel pending operations, drain completions, and join the reactor thread.
  */
 
 /* glibc hides POSIX/GNU socket declarations (poll, accept4, SOCK_NONBLOCK,
@@ -78,6 +79,10 @@ static lean_obj_res io_invalid_argument(char const * msg) {
 
 static lean_obj_res io_other_error(int code, char const * msg) {
     return lean_io_result_mk_error(lean_mk_io_error_other_error((uint32_t)code, lean_mk_string(msg)));
+}
+
+static lean_obj_res io_reactor_shutdown(void) {
+    return io_other_error(ECANCELED, "domino reactor has been shut down");
 }
 
 static lean_obj_res mk_except_ok(lean_obj_arg value) {
@@ -413,15 +418,26 @@ typedef struct domino_pipe {
 
 static lean_external_class * g_pipe_class;
 
-/* Lazy reactor startup synchronization. */
-static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
-static atomic_bool g_reactor_started;
+enum reactor_state {
+    REACTOR_UNSTARTED = 0,
+    REACTOR_RUNNING,
+    REACTOR_STOPPING,
+    REACTOR_STOPPED
+};
 
-/* Reactor state mutex. Golden rule: NEVER call lean_dec or lean_io_promise_resolve
- * while holding `g_reactor_mutex`, so finalizers and (sync := true) continuations
- * can freely interact with domino without deadlocking. */
+/* Reactor lifecycle synchronization.
+ * Lock order (never invert): g_init_mutex -> g_reactor_mutex -> g_finalize_mutex -> g_wake_mutex.
+ * Golden rule: NEVER call lean_dec, lean_io_promise_resolve, or pthread_join
+ * while holding any mutex, so finalizers and (sync := true) continuations can
+ * freely interact with domino without deadlocking. */
+static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int g_reactor_state_atomic;
+
 static pthread_mutex_t g_reactor_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_poll_done_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_shutdown_cond = PTHREAD_COND_INITIALIZER;
+static enum reactor_state g_reactor_state = REACTOR_UNSTARTED;
+static pthread_t g_reactor_thread;
 static bool g_in_poll;
 static domino_pipe * g_active_head;
 static domino_pipe * g_active_tail;
@@ -432,13 +448,16 @@ static struct pollfd * g_init_pollfds;
 static domino_pipe ** g_init_poll_sockets;
 static size_t g_init_poll_cap;
 
-/* Self-pipe wake-up channel. */
+/* Self-pipe wake-up channel. `g_wake_mutex` is a leaf lock guarding `g_wake_wr`
+ * so concurrent wakes can never race with closing the pipe during shutdown. */
+static pthread_mutex_t g_wake_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_wake_rd = -1;
 static int g_wake_wr = -1;
 
-/* Leaf mutex for finalizers: never held across syscalls or Lean calls. */
+/* Leaf mutex for finalizers: never held across blocking syscalls or Lean calls. */
 static pthread_mutex_t g_finalize_mutex = PTHREAD_MUTEX_INITIALIZER;
 static domino_pipe * g_finalize_head;
+static bool g_finalize_direct;
 
 static _Thread_local bool t_on_reactor_thread;
 
@@ -451,11 +470,16 @@ static domino_pipe * to_pipe(b_lean_obj_arg o) {
 }
 
 static void wake_reactor(void) {
-    uint8_t byte = 1;
-    ssize_t n;
-    do {
-        n = write(g_wake_wr, &byte, 1);
-    } while (n < 0 && errno == EINTR);
+    pthread_mutex_lock(&g_wake_mutex);
+    int fd = g_wake_wr;
+    if (fd >= 0) {
+        uint8_t byte = 1;
+        ssize_t n;
+        do {
+            n = write(fd, &byte, 1);
+        } while (n < 0 && errno == EINTR);
+    }
+    pthread_mutex_unlock(&g_wake_mutex);
 }
 
 static bool pipe_has_pending_ops(domino_pipe const * p) {
@@ -880,15 +904,15 @@ static void handle_accept(domino_pipe * p, comp_list * comps) {
     }
 }
 
-static void fail_all_on_nval(domino_pipe * p, comp_list * comps) {
+static void fail_all_pending(domino_pipe * p, int err, comp_list * comps) {
     if (p->connecting) {
         p->connecting = false;
         lean_object * cp = p->connect_promise;
         p->connect_promise = NULL;
-        p->comp_connect = (comp_node){ .kind = COMP_UNIT, .promise = cp, .err = EBADF };
+        p->comp_connect = (comp_node){ .kind = COMP_UNIT, .promise = cp, .err = err };
         comp_push(comps, &p->comp_connect);
     }
-    fail_pending_read(p, EBADF, comps);
+    fail_pending_read(p, err, comps);
     if (p->accept_promise != NULL) {
         lean_object * ap = p->accept_promise;
         enum accept_kind ak = p->accept_kind;
@@ -898,11 +922,26 @@ static void fail_all_on_nval(domino_pipe * p, comp_list * comps) {
             .kind = (ak == ACCEPT_CONN ? COMP_ACCEPT : COMP_UNIT),
             .promise = ap,
             .fd = -1,
-            .err = EBADF
+            .err = err
         };
         comp_push(comps, &p->comp_accept);
     }
-    fail_queued_writes_and_shutdown(p, EBADF, comps);
+    fail_queued_writes_and_shutdown(p, err, comps);
+}
+
+static void cancel_all_active_locked(comp_list * comps) {
+    domino_pipe * cur = g_active_head;
+    while (cur != NULL) {
+        domino_pipe * next = cur->next_active;
+        fail_all_pending(cur, ECANCELED, comps);
+        lean_object * dec_self = NULL;
+        reactor_sync_pipe(cur, cur->self, &dec_self);
+        if (dec_self != NULL) {
+            cur->comp_drop = (comp_node){ .kind = COMP_DROP, .obj = dec_self };
+            comp_push(comps, &cur->comp_drop);
+        }
+        cur = next;
+    }
 }
 
 static void drain_wake_pipe(void) {
@@ -918,27 +957,34 @@ static void drain_wake_pipe(void) {
     }
 }
 
+static void free_finalized_pipe(domino_pipe * p) {
+    /* Unlink before closing so another listener cannot bind the path before unlink. */
+    if (p->bound_path != NULL) {
+        unlink(p->bound_path);
+        free(p->bound_path);
+        p->bound_path = NULL;
+    }
+    if (p->fd >= 0) {
+        close(p->fd);
+        p->fd = -1;
+    }
+    free(p);
+}
+
+static void free_finalized_list(domino_pipe * list) {
+    while (list != NULL) {
+        domino_pipe * p = list;
+        list = p->finalize_next;
+        free_finalized_pipe(p);
+    }
+}
+
 static void drain_finalized_pipes(void) {
     pthread_mutex_lock(&g_finalize_mutex);
     domino_pipe * list = g_finalize_head;
     g_finalize_head = NULL;
     pthread_mutex_unlock(&g_finalize_mutex);
-
-    while (list != NULL) {
-        domino_pipe * p = list;
-        list = p->finalize_next;
-        /* Unlink before closing so another listener cannot bind the path before unlink. */
-        if (p->bound_path != NULL) {
-            unlink(p->bound_path);
-            free(p->bound_path);
-            p->bound_path = NULL;
-        }
-        if (p->fd >= 0) {
-            close(p->fd);
-            p->fd = -1;
-        }
-        free(p);
-    }
+    free_finalized_list(list);
 }
 
 /* =========================================================================
@@ -969,6 +1015,9 @@ static void * reactor_main(void * arg) {
     struct pollfd * pollfds = g_init_pollfds;
     domino_pipe ** poll_sockets = g_init_poll_sockets;
     size_t poll_cap = g_init_poll_cap;
+    g_init_pollfds = NULL;
+    g_init_poll_sockets = NULL;
+    g_init_poll_cap = 0;
     size_t poll_limit = initial_poll_limit();
     comp_list comps = { NULL, NULL };
 
@@ -984,6 +1033,14 @@ static void * reactor_main(void * arg) {
         drain_finalized_pipes();
 
         pthread_mutex_lock(&g_reactor_mutex);
+        if (g_reactor_state == REACTOR_STOPPING) {
+            cancel_all_active_locked(&comps);
+            pthread_mutex_unlock(&g_reactor_mutex);
+            comp_dispatch_all(&comps);
+            drain_finalized_pipes();
+            break;
+        }
+
         size_t need = g_active_count + 1;
         if (need > poll_limit) {
             need = poll_limit;
@@ -1075,6 +1132,14 @@ static void * reactor_main(void * arg) {
         }
         pthread_cond_broadcast(&g_poll_done_cond);
 
+        if (g_reactor_state == REACTOR_STOPPING) {
+            cancel_all_active_locked(&comps);
+            pthread_mutex_unlock(&g_reactor_mutex);
+            comp_dispatch_all(&comps);
+            drain_finalized_pipes();
+            break;
+        }
+
         if (nready > 0) {
             for (size_t i = 1; i < nfds; i++) {
                 short revents = pollfds[i].revents;
@@ -1087,7 +1152,7 @@ static void * reactor_main(void * arg) {
                 }
 
                 if (revents & POLLNVAL) {
-                    fail_all_on_nval(cur, &comps);
+                    fail_all_pending(cur, EBADF, &comps);
                 } else {
                     if (cur->connecting && (revents & (POLLOUT | POLLERR | POLLHUP))) {
                         handle_connect(cur, &comps);
@@ -1143,6 +1208,11 @@ static void * reactor_main(void * arg) {
         }
     }
 
+    free(pollfds);
+    free(poll_sockets);
+    if (scratch != fallback_scratch) {
+        free(scratch);
+    }
     return NULL;
 }
 
@@ -1179,33 +1249,21 @@ static int start_reactor_locked(void) {
     }
 
     g_wake_rd = fds[0];
+    pthread_mutex_lock(&g_wake_mutex);
     g_wake_wr = fds[1];
+    pthread_mutex_unlock(&g_wake_mutex);
     g_init_pollfds = pollfds;
     g_init_poll_sockets = poll_sockets;
     g_init_poll_cap = DOMINO_INITIAL_POLL_CAP;
 
-    pthread_attr_t attr;
-    err = pthread_attr_init(&attr);
+    err = pthread_create(&g_reactor_thread, NULL, reactor_main, NULL);
     if (err != 0) {
-        close(g_wake_rd);
-        close(g_wake_wr);
-        g_wake_rd = g_wake_wr = -1;
-        free(pollfds);
-        free(poll_sockets);
-        g_init_pollfds = NULL;
-        g_init_poll_sockets = NULL;
-        g_init_poll_cap = 0;
-        return err;
-    }
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-
-    pthread_t thread;
-    err = pthread_create(&thread, &attr, reactor_main, NULL);
-    pthread_attr_destroy(&attr);
-    if (err != 0) {
-        close(g_wake_rd);
-        close(g_wake_wr);
-        g_wake_rd = g_wake_wr = -1;
+        pthread_mutex_lock(&g_wake_mutex);
+        g_wake_wr = -1;
+        pthread_mutex_unlock(&g_wake_mutex);
+        close(fds[0]);
+        close(fds[1]);
+        g_wake_rd = -1;
         free(pollfds);
         free(poll_sockets);
         g_init_pollfds = NULL;
@@ -1216,21 +1274,117 @@ static int start_reactor_locked(void) {
     return 0;
 }
 
-static int ensure_reactor(void) {
-    if (atomic_load_explicit(&g_reactor_started, memory_order_acquire)) {
+static int ensure_reactor(bool * out_shutdown) {
+    *out_shutdown = false;
+    int state = atomic_load_explicit(&g_reactor_state_atomic, memory_order_acquire);
+    if (state == REACTOR_RUNNING) {
         return 0;
     }
+    if (state == REACTOR_STOPPING || state == REACTOR_STOPPED) {
+        *out_shutdown = true;
+        return 0;
+    }
+
     pthread_mutex_lock(&g_init_mutex);
-    if (atomic_load_explicit(&g_reactor_started, memory_order_relaxed)) {
+    pthread_mutex_lock(&g_reactor_mutex);
+    enum reactor_state cur = g_reactor_state;
+    pthread_mutex_unlock(&g_reactor_mutex);
+
+    if (cur == REACTOR_RUNNING) {
         pthread_mutex_unlock(&g_init_mutex);
         return 0;
     }
+    if (cur == REACTOR_STOPPING || cur == REACTOR_STOPPED) {
+        pthread_mutex_unlock(&g_init_mutex);
+        *out_shutdown = true;
+        return 0;
+    }
+
     int err = start_reactor_locked();
     if (err == 0) {
-        atomic_store_explicit(&g_reactor_started, true, memory_order_release);
+        pthread_mutex_lock(&g_reactor_mutex);
+        g_reactor_state = REACTOR_RUNNING;
+        atomic_store_explicit(&g_reactor_state_atomic, REACTOR_RUNNING, memory_order_release);
+        pthread_mutex_unlock(&g_reactor_mutex);
     }
     pthread_mutex_unlock(&g_init_mutex);
     return err;
+}
+
+/* Domino.Internal.shutdown : IO Unit */
+LEAN_EXPORT lean_obj_res domino_shutdown(void) {
+    if (t_on_reactor_thread) {
+        return io_other_error(EDEADLK,
+            "cannot shut down domino from inside a synchronous reactor callback");
+    }
+
+    pthread_mutex_lock(&g_init_mutex);
+    pthread_mutex_lock(&g_reactor_mutex);
+    enum reactor_state cur = g_reactor_state;
+
+    if (cur == REACTOR_UNSTARTED) {
+        g_reactor_state = REACTOR_STOPPED;
+        atomic_store_explicit(&g_reactor_state_atomic, REACTOR_STOPPED, memory_order_release);
+        pthread_mutex_lock(&g_finalize_mutex);
+        g_finalize_direct = true;
+        pthread_mutex_unlock(&g_finalize_mutex);
+        pthread_mutex_unlock(&g_reactor_mutex);
+        pthread_mutex_unlock(&g_init_mutex);
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+
+    if (cur == REACTOR_STOPPED) {
+        pthread_mutex_unlock(&g_reactor_mutex);
+        pthread_mutex_unlock(&g_init_mutex);
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+
+    if (cur == REACTOR_STOPPING) {
+        pthread_mutex_unlock(&g_init_mutex);
+        while (g_reactor_state != REACTOR_STOPPED) {
+            pthread_cond_wait(&g_shutdown_cond, &g_reactor_mutex);
+        }
+        pthread_mutex_unlock(&g_reactor_mutex);
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+
+    /* REACTOR_RUNNING -> REACTOR_STOPPING */
+    g_reactor_state = REACTOR_STOPPING;
+    atomic_store_explicit(&g_reactor_state_atomic, REACTOR_STOPPING, memory_order_release);
+    pthread_t thread = g_reactor_thread;
+    pthread_mutex_unlock(&g_reactor_mutex);
+    pthread_mutex_unlock(&g_init_mutex);
+
+    wake_reactor();
+    pthread_join(thread, NULL);
+
+    /* Reactor thread has exited: switch finalizers to direct cleanup and drain any queued pipes. */
+    pthread_mutex_lock(&g_finalize_mutex);
+    g_finalize_direct = true;
+    domino_pipe * leftover = g_finalize_head;
+    g_finalize_head = NULL;
+    pthread_mutex_unlock(&g_finalize_mutex);
+    free_finalized_list(leftover);
+
+    pthread_mutex_lock(&g_wake_mutex);
+    int wr = g_wake_wr;
+    g_wake_wr = -1;
+    if (wr >= 0) {
+        close(wr);
+    }
+    pthread_mutex_unlock(&g_wake_mutex);
+    if (g_wake_rd >= 0) {
+        close(g_wake_rd);
+        g_wake_rd = -1;
+    }
+
+    pthread_mutex_lock(&g_reactor_mutex);
+    g_reactor_state = REACTOR_STOPPED;
+    atomic_store_explicit(&g_reactor_state_atomic, REACTOR_STOPPED, memory_order_release);
+    pthread_cond_broadcast(&g_shutdown_cond);
+    pthread_mutex_unlock(&g_reactor_mutex);
+
+    return lean_io_result_mk_ok(lean_box(0));
 }
 
 /* =========================================================================
@@ -1263,10 +1417,16 @@ static void pipe_foreach(void * ptr, b_lean_obj_arg f) {
 
 /* Finalizers may run on any thread, including the reactor thread during lean_dec.
  * Queue the pipe for cleanup and free on the reactor thread using the intrusive
- * link so finalization never blocks, allocates, or deadlocks. */
+ * link so finalization never blocks, allocates, or deadlocks. After reactor
+ * shutdown, clean up directly since the reactor thread has exited. */
 static void pipe_finalizer(void * ptr) {
     domino_pipe * p = (domino_pipe *)ptr;
     pthread_mutex_lock(&g_finalize_mutex);
+    if (g_finalize_direct) {
+        pthread_mutex_unlock(&g_finalize_mutex);
+        free_finalized_pipe(p);
+        return;
+    }
     p->finalize_next = g_finalize_head;
     g_finalize_head = p;
     pthread_mutex_unlock(&g_finalize_mutex);
@@ -1289,7 +1449,11 @@ static lean_obj_res pipe_make_with_fd(int fd, bool connected, int * out_err) {
 
 /* Domino.Internal.Pipe.new : IO Pipe */
 LEAN_EXPORT lean_obj_res domino_pipe_new(void) {
-    int err = ensure_reactor();
+    bool reactor_stopped = false;
+    int err = ensure_reactor(&reactor_stopped);
+    if (reactor_stopped) {
+        return io_reactor_shutdown();
+    }
     if (err != 0) {
         return io_errno(err);
     }
@@ -1324,12 +1488,15 @@ LEAN_EXPORT lean_obj_res domino_pipe_connect(b_lean_obj_arg socket, b_lean_obj_a
 
     lean_object * promise = mk_mt_promise();
     int sync_err = 0;
+    bool reactor_stopped = false;
     int promise_err = 0;
     bool pending = false;
 
     pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
         sync_err = EBADF;
+    } else if (g_reactor_state != REACTOR_RUNNING) {
+        reactor_stopped = true;
     } else if (p->connecting) {
         sync_err = EALREADY;
     } else if (p->connected) {
@@ -1355,6 +1522,10 @@ LEAN_EXPORT lean_obj_res domino_pipe_connect(b_lean_obj_arg socket, b_lean_obj_a
     }
     pthread_mutex_unlock(&g_reactor_mutex);
 
+    if (reactor_stopped) {
+        lean_dec(promise);
+        return io_reactor_shutdown();
+    }
     if (sync_err != 0) {
         lean_dec(promise);
         return io_errno(sync_err);
@@ -1374,6 +1545,21 @@ LEAN_EXPORT lean_obj_res domino_pipe_send(b_lean_obj_arg socket, lean_obj_arg da
 
     if (count == 0) {
         lean_dec(data);
+        int err = 0;
+        bool reactor_stopped = false;
+        pthread_mutex_lock(&g_reactor_mutex);
+        if (p->closed) {
+            err = EBADF;
+        } else if (g_reactor_state != REACTOR_RUNNING) {
+            reactor_stopped = true;
+        }
+        pthread_mutex_unlock(&g_reactor_mutex);
+        if (reactor_stopped) {
+            return io_reactor_shutdown();
+        }
+        if (err != 0) {
+            return io_errno(err);
+        }
         lean_object * promise = mk_mt_promise();
         resolve_errno(0, promise);
         return lean_io_result_mk_ok(promise);
@@ -1403,9 +1589,12 @@ LEAN_EXPORT lean_obj_res domino_pipe_send(b_lean_obj_arg socket, lean_obj_arg da
     req->count = count;
 
     int err = 0;
+    bool reactor_stopped = false;
     pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
         err = EBADF;
+    } else if (g_reactor_state != REACTOR_RUNNING) {
+        reactor_stopped = true;
     } else if (!p->connected && !p->connecting) {
         err = ENOTCONN;
     } else if (p->shutdown_requested) {
@@ -1422,12 +1611,12 @@ LEAN_EXPORT lean_obj_res domino_pipe_send(b_lean_obj_arg socket, lean_obj_arg da
     }
     pthread_mutex_unlock(&g_reactor_mutex);
 
-    if (err != 0) {
+    if (reactor_stopped || err != 0) {
         lean_dec(req->promise);
         lean_dec(req->data);
         free(req);
         lean_dec(promise);
-        return io_errno(err);
+        return reactor_stopped ? io_reactor_shutdown() : io_errno(err);
     }
 
     wake_reactor();
@@ -1445,10 +1634,13 @@ LEAN_EXPORT lean_obj_res domino_pipe_recv(b_lean_obj_arg socket, uint64_t size) 
 
     lean_object * promise = mk_mt_promise();
     int err = 0;
+    bool reactor_stopped = false;
 
     pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
         err = EBADF;
+    } else if (g_reactor_state != REACTOR_RUNNING) {
+        reactor_stopped = true;
     } else if (!p->connected && !p->connecting) {
         err = ENOTCONN;
     } else if (p->read_promise != NULL) {
@@ -1463,6 +1655,10 @@ LEAN_EXPORT lean_obj_res domino_pipe_recv(b_lean_obj_arg socket, uint64_t size) 
     }
     pthread_mutex_unlock(&g_reactor_mutex);
 
+    if (reactor_stopped) {
+        lean_dec(promise);
+        return io_reactor_shutdown();
+    }
     if (err != 0) {
         lean_dec(promise);
         return io_errno(err);
@@ -1478,6 +1674,7 @@ LEAN_EXPORT lean_obj_res domino_pipe_wait_readable(b_lean_obj_arg socket) {
 
     lean_object * promise = mk_mt_promise();
     int sync_err = 0;
+    bool reactor_stopped = false;
     int immediate_err = 0;
     bool immediate = false;
     bool has_data = false;
@@ -1485,6 +1682,8 @@ LEAN_EXPORT lean_obj_res domino_pipe_wait_readable(b_lean_obj_arg socket) {
     pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
         sync_err = EBADF;
+    } else if (g_reactor_state != REACTOR_RUNNING) {
+        reactor_stopped = true;
     } else if (!p->connected && !p->connecting) {
         sync_err = ENOTCONN;
     } else if (p->read_promise != NULL) {
@@ -1521,6 +1720,10 @@ LEAN_EXPORT lean_obj_res domino_pipe_wait_readable(b_lean_obj_arg socket) {
     }
     pthread_mutex_unlock(&g_reactor_mutex);
 
+    if (reactor_stopped) {
+        lean_dec(promise);
+        return io_reactor_shutdown();
+    }
     if (sync_err != 0) {
         lean_dec(promise);
         return io_errno(sync_err);
@@ -1584,9 +1787,12 @@ LEAN_EXPORT lean_obj_res domino_pipe_bind(b_lean_obj_arg socket, b_lean_obj_arg 
         return io_errno(ENOMEM);
     }
 
+    bool reactor_stopped = false;
     pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
         err = EBADF;
+    } else if (g_reactor_state != REACTOR_RUNNING) {
+        reactor_stopped = true;
     } else if (p->bound_path != NULL) {
         err = EINVAL;
     } else if (bind(p->fd, (struct sockaddr *)&sa, salen) < 0) {
@@ -1598,6 +1804,9 @@ LEAN_EXPORT lean_obj_res domino_pipe_bind(b_lean_obj_arg socket, b_lean_obj_arg 
     pthread_mutex_unlock(&g_reactor_mutex);
 
     free(path_copy);
+    if (reactor_stopped) {
+        return io_reactor_shutdown();
+    }
     if (err != 0) {
         return io_errno(err);
     }
@@ -1608,10 +1817,13 @@ LEAN_EXPORT lean_obj_res domino_pipe_bind(b_lean_obj_arg socket, b_lean_obj_arg 
 LEAN_EXPORT lean_obj_res domino_pipe_listen(b_lean_obj_arg socket, uint32_t backlog) {
     domino_pipe * p = to_pipe(socket);
     int err = 0;
+    bool reactor_stopped = false;
 
     pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
         err = EBADF;
+    } else if (g_reactor_state != REACTOR_RUNNING) {
+        reactor_stopped = true;
     } else if (listen(p->fd, backlog > INT_MAX ? INT_MAX : (int)backlog) < 0) {
         err = errno;
     } else {
@@ -1619,16 +1831,20 @@ LEAN_EXPORT lean_obj_res domino_pipe_listen(b_lean_obj_arg socket, uint32_t back
     }
     pthread_mutex_unlock(&g_reactor_mutex);
 
+    if (reactor_stopped) {
+        return io_reactor_shutdown();
+    }
     if (err != 0) {
         return io_errno(err);
     }
     return lean_io_result_mk_ok(lean_box(0));
 }
 
-enum accept_check { ACCEPT_OK, ACCEPT_CLOSED, ACCEPT_PENDING, ACCEPT_NOT_LISTENING };
+enum accept_check { ACCEPT_OK, ACCEPT_CLOSED, ACCEPT_SHUTDOWN, ACCEPT_PENDING, ACCEPT_NOT_LISTENING };
 
 static enum accept_check check_accept(domino_pipe const * p) {
     if (p->closed) return ACCEPT_CLOSED;
+    if (g_reactor_state != REACTOR_RUNNING) return ACCEPT_SHUTDOWN;
     if (p->accept_promise != NULL) return ACCEPT_PENDING;
     if (!p->listening) return ACCEPT_NOT_LISTENING;
     return ACCEPT_OK;
@@ -1637,6 +1853,7 @@ static enum accept_check check_accept(domino_pipe const * p) {
 static lean_obj_res accept_check_error(enum accept_check check) {
     switch (check) {
     case ACCEPT_CLOSED: return io_errno(EBADF);
+    case ACCEPT_SHUTDOWN: return io_reactor_shutdown();
     case ACCEPT_PENDING: return io_other_error(EALREADY, "parallel accept is not allowed");
     case ACCEPT_NOT_LISTENING: return io_invalid_argument("socket is not listening");
     default: return NULL;
@@ -1801,6 +2018,7 @@ LEAN_EXPORT lean_obj_res domino_pipe_shutdown(b_lean_obj_arg socket) {
 
     lean_object * promise = mk_mt_promise();
     int sync_err = 0;
+    bool reactor_stopped = false;
     bool already = false;
     bool pending = false;
     int shut_err = 0;
@@ -1808,6 +2026,8 @@ LEAN_EXPORT lean_obj_res domino_pipe_shutdown(b_lean_obj_arg socket) {
     pthread_mutex_lock(&g_reactor_mutex);
     if (p->closed) {
         sync_err = EBADF;
+    } else if (g_reactor_state != REACTOR_RUNNING) {
+        reactor_stopped = true;
     } else if (!p->connected && !p->connecting) {
         sync_err = ENOTCONN;
     } else if (p->shutdown_requested) {
@@ -1828,6 +2048,10 @@ LEAN_EXPORT lean_obj_res domino_pipe_shutdown(b_lean_obj_arg socket) {
     }
     pthread_mutex_unlock(&g_reactor_mutex);
 
+    if (reactor_stopped) {
+        lean_dec(promise);
+        return io_reactor_shutdown();
+    }
     if (already) {
         lean_dec(promise);
         return io_other_error(EALREADY, "shutdown already requested");

@@ -131,4 +131,11 @@ opaque getSockName (pipe : @& Pipe) : IO (Option String)
 
 end Pipe
 
+/--
+Shuts down domino's background reactor thread, cancelling any pending operations, draining queued
+completions, and joining the reactor thread before returning.
+-/
+@[extern "domino_shutdown"]
+opaque shutdown : IO Unit
+
 end Domino.Internal

@@ -410,13 +410,95 @@ private def firstUseInSyncCase (dir : System.FilePath) : IO Unit := do
     client.close
     server.close).block
 
+/-- Calling `Domino.shutdown` before any socket is created is idempotent and stops later creation. -/
+private def shutdownBeforeStartCase (_dir : System.FilePath) : IO Unit := do
+  Domino.shutdown
+  Domino.shutdown
+  (do
+    expectFailure "Server.mk after shutdown" (Server.mk : IO Server)
+    expectFailure "Client.mk after shutdown" (Client.mk : IO Client)).block
+
 /--
-Cases that must make the first domino operation in their process. They run only when named, and
-the driver runs each in a process of its own.
+`Domino.shutdown` cancels pending operations, drains queued completions (including `(sync := true)`
+continuations), joins the reactor thread, rejects later operations, and still allows closing and
+finalizing existing sockets.
+-/
+private def shutdownCancelsPendingCase (dir : System.FilePath) : IO Unit := do
+  let path := dir / "s"
+  let unclosedPath := dir / "unclosed"
+  let latePath := dir / "late"
+  let server ← listening path
+  let unboundServer ← Server.mk
+  let unclosedRef ← IO.mkRef (some (← listening unclosedPath))
+  let (client, accepted) ← (pair server path).block
+  let pendingAccept ← server.native.accept
+  let pendingRecv ← accepted.native.recv? 16
+  let syncRan ← IO.mkRef false
+  let syncShutdownFailed ← IO.mkRef false
+  let syncNewFailed ← IO.mkRef false
+  discard <| BaseIO.mapTask (t := pendingRecv.result?) (sync := true) fun _ => do
+    let shutFailed := !(← Domino.shutdown.toBaseIO).isOk
+    let newFailed := !(← (Client.mk : IO Client).toBaseIO).isOk
+    syncShutdownFailed.set shutFailed
+    syncNewFailed.set newFailed
+    syncRan.set true
+  -- Give the reactor a moment to enter `poll(2)` with the pending operations.
+  IO.sleep 10
+  -- Concurrent shutdown callers must both succeed after the reactor has exited.
+  let otherShutdown ← IO.asTask Domino.shutdown
+  Domino.shutdown
+  IO.ofExcept (← IO.wait otherShutdown)
+  -- Completions must already have been dispatched before `Domino.shutdown` returned.
+  unless ← syncRan.get do
+    throw (IO.userError "synchronous continuation did not run before Domino.shutdown returned")
+  unless ← syncShutdownFailed.get do
+    throw (IO.userError "Domino.shutdown inside synchronous reactor callback should have failed")
+  unless ← syncNewFailed.get do
+    throw (IO.userError "Client.mk inside shutdown callback should have failed")
+  match ← IO.wait pendingAccept.result? with
+  | some (.error _) => pure ()
+  | _ => throw (IO.userError "pending accept did not fail on Domino.shutdown")
+  match ← IO.wait pendingRecv.result? with
+  | some (.error _) => pure ()
+  | _ => throw (IO.userError "pending recv did not fail on Domino.shutdown")
+  -- Idempotent after stopping.
+  Domino.shutdown
+  (do
+    expectFailure "Server.mk after shutdown" (Server.mk : IO Server)
+    expectFailure "Client.mk after shutdown" (Client.mk : IO Client)
+    expectFailure "bind after shutdown" (unboundServer.bind latePath)
+    expectFailure "listen after shutdown" (unboundServer.listen 16)
+    expectFailure "accept after shutdown" server.accept
+    expectFailure "tryAccept after shutdown" server.tryAccept
+    expectFailure "send after shutdown" (client.send "x".toUTF8)
+    expectFailure "sendAll #[] after shutdown" (client.sendAll #[])
+    expectFailure "recv? after shutdown" (accepted.recv? 16)
+    expectFailure "client shutdown after reactor shutdown" client.shutdown).block
+  if ← fileExists latePath then
+    throw (IO.userError "bind after Domino.shutdown created a socket file")
+  -- Closing existing sockets still works and removes bound socket files.
+  unboundServer.close
+  accepted.close
+  client.close
+  server.close
+  if ← fileExists path then
+    throw (IO.userError "server.close after Domino.shutdown left its socket file")
+  -- Dropping an unclosed bound socket after shutdown still cleans up via direct finalization.
+  unless ← fileExists unclosedPath do
+    throw (IO.userError "unclosed socket file vanished before drop")
+  unclosedRef.set none
+  if ← fileExists unclosedPath then
+    throw (IO.userError "direct finalizer after Domino.shutdown left its socket file")
+
+/--
+Cases that must run in a process of their own (either making the first domino operation or shutting
+down the process-wide reactor). They run only when named, and the driver spawns one process each.
 -/
 private def isolatedCases : List (String × (System.FilePath → IO Unit)) := [
   ("firstUseAfterAwait", firstUseAfterAwaitCase),
-  ("firstUseInSync", firstUseInSyncCase)
+  ("firstUseInSync", firstUseInSyncCase),
+  ("shutdownBeforeStart", shutdownBeforeStartCase),
+  ("shutdownCancelsPending", shutdownCancelsPendingCase)
 ]
 
 /-- Runs the cases named in `args`, or every case. Returns the number of failures. -/
@@ -440,4 +522,5 @@ public def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"  FAILED: {e}"
       failures := failures + 1
   IO.println s!"{selected.length - failures.toNat}/{selected.length} passed"
+  Domino.shutdown
   return failures
