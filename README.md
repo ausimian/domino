@@ -4,7 +4,7 @@ Asynchronous Unix domain stream sockets for Lean 4, with the same interface as
 `Std.Async.TCP.Socket`. domino drives non-blocking `AF_UNIX` `SOCK_STREAM`
 sockets on a lazily-started private POSIX `poll(2)` reactor thread.
 
-It needs Lean `v4.37.0-rc2` and runs on macOS and Linux. Windows is not supported.
+It needs Lean `v4.37.1` and runs on macOS and Linux. Windows is not supported.
 
 ## Usage
 
