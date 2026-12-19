@@ -18,7 +18,9 @@ The native shim implementing Unix domain stream sockets on a private POSIX `poll
 target dominoShimO pkg : System.FilePath := do
   let source ← shimSource.fetch
   let weakArgs := #["-I", (← getLeanIncludeDir).toString]
-  let traceArgs := (← warningFlags) ++ #["-fPIC"]
+  -- Lake gives `buildO` targets no optimisation flags, so take them from the build type, as Lake
+  -- does for the C it generates from Lean: `-O3 -DNDEBUG` in the default `release`.
+  let traceArgs := pkg.buildType.leancArgs ++ (← warningFlags) ++ #["-fPIC"]
   buildO (pkg.buildDir / "native" / "domino_shim.o") source weakArgs traceArgs
     (extraDepTrace := getLeanTrace)
 
